@@ -25,6 +25,25 @@ Abre <http://localhost:8000> en **Chrome o Chromium de escritorio** (Web MIDI y 
 - **Pruebas automatizadas**: `node --test test.mjs`
 - **Regenerar el motor WASM del clock**: `node build-wasm.mjs`
 
+## Conectar dispositivos MIDI y audio
+
+Abre el panel **Dispositivos y ruteo** debajo del arreglo:
+
+### MIDI (entrada de notas y reloj externo)
+
+1. Conecta tus sintetizadores o controladores por USB MIDI (o mediante una interfaz MIDI).
+2. Pulsa **Detectar dispositivos** y concede el permiso de Web MIDI en Chrome/Chromium.
+3. En **Entrada de notas**, selecciona el puerto desde el que quieres grabar notas MIDI.
+4. En **Salidas de reloj**, marca una o varias salidas para enviar el clock externo (24 PPQN) con **Start** (`0xFA`) y **Stop** (`0xFC`).
+5. Mantén la pestaña visible mientras envías clock: si se oculta o se desconecta una salida, el reloj se detiene automáticamente.
+
+### Audio (entrada de línea)
+
+1. Conecta las salidas de línea de tus sintetizadores a tu interfaz de audio.
+2. Pulsa **Habilitar audio** y acepta el permiso del navegador.
+3. Elige tu interfaz en **Entrada de la interfaz**.
+4. Verifica el nivel en el medidor de la pista **02 / AUDIO** y en la lectura en dBFS (la señal capturada no se envía de vuelta a los altavoces para evitar acoples).
+
 ## Edición de clips y atajos
 
 Cada pista (MIDI y audio) tiene un clip que guarda únicamente sus datos de edición: posición en el arreglo (en negras sobre el mapa de tempo) y tramo de la toma fuente que reproduce. Los buffers PCM y los eventos MIDI originales nunca se modifican.
