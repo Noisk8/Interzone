@@ -1,3 +1,11 @@
+export function peakOf(chunks){
+ let peak=0;
+ for(const c of chunks){
+  for(let i=0;i<c.left.length;i++){const a=Math.abs(c.left[i]);if(a>peak)peak=a;}
+  if(c.right&&c.right!==c.left)for(let i=0;i<c.right.length;i++){const a=Math.abs(c.right[i]);if(a>peak)peak=a;}
+ }
+ return peak;
+}
 export function normalizePeak(chunks,targetDb=-1){
  let peak=0;
  for(const c of chunks){

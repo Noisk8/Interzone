@@ -3,7 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>INTERZONE · Estación MIDI y audio</title><meta name="description" content="Estación local multipista de grabación y sincronía para sintetizadores."><link rel="stylesheet" href="./daw.css"></head>
 <body><main class="shell">
-<header class="top"><div class="brand"><span class="logo" aria-hidden="true">IZ</span><div><h1>INTERZONE</h1><p>Estación MIDI y audio</p></div></div><output id="transport" class="engine" role="status">Cargando motor WASM</output></header>
+<header class="top"><div class="brand"><span class="logo" aria-hidden="true">IZ</span><div><h1>INTERZONE</h1><p>Estación MIDI y audio</p></div></div><div class="hdr-right"><output id="transport" class="engine" role="status">Cargando motor WASM</output><output id="perf" class="perf" title="Rendimiento: coste de repintado, jitter del planificador MIDI, b&uacute;fer anticipativo, interrupciones de audio y memoria de la toma"></output></div></header>
 <section class="transport" aria-label="Transporte">
   <div class="counter"><output id="position" aria-label="Compás y pulso">01.01</output><small>COMPÁS / PULSO · 4/4</small></div>
   <div class="control"><label for="bpm">TEMPO <span>BPM</span></label><input type="number" id="bpm" min="30" max="300" step="0.1" value="120"></div>

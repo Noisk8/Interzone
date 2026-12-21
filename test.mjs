@@ -529,3 +529,252 @@ test('MIDI hardware (X0X / 303): decodifica paquetes USB con múltiples notas, R
  const next=parseMidiPacket(new Uint8Array([60,95]),0x90);
  assert.deepEqual(next,[[0x90,60,95]]);
 });
+import {sendMidiStop,isHardwareStopMessage} from './dist/transport.mjs';
+test('Clock MIDI Stop: funciona en Chrome sin MIDIOutput.clear() y responde a Stop físico (0xFC / MMC)',()=>{
+ const sent=[];
+ // En Chrome/Chromium MIDIOutput.prototype.clear es undefined
+ const chromePort={clear:undefined,send:(bytes,ts)=>sent.push({bytes,ts})};
+ assert.equal(sendMidiStop([chromePort],1000,70),1);
+ // Envía 0xFC inmediato y un segundo 0xFC tras vaciar los pulsos 0xF8 pre-agendados (+82 ms)
+ assert.equal(sent.length,2);
+ assert.deepEqual(sent[0],{bytes:[0xfc],ts:undefined});
+ assert.deepEqual(sent[1],{bytes:[0xfc],ts:1082});
+
+ assert.equal(isHardwareStopMessage(new Uint8Array([0xfc])),true);
+ assert.equal(isHardwareStopMessage(new Uint8Array([0xf0,0x7f,0x7f,0x06,0x01,0xf7])),true);
+ assert.equal(isHardwareStopMessage(new Uint8Array([0xf8])),false);
+});
+
+// =====================================================================
+// Guardas de calidad: impiden que reaparezcan clases de error ya vistas
+// =====================================================================
+import {peakOf} from './dist/codec.mjs';
+
+// Simula una salida MIDI de Chrome: sin clear(), con cola de mensajes programados por timestamp.
+function chromeMidiPort(){
+ const log=[];
+ return {log,clear:undefined,send(bytes,ts){log.push({ts:ts??null,bytes:[...bytes]});}};
+}
+// Orden de entrega real: inmediatos primero (en el instante 'at'), programados en su timestamp.
+function deliveryOrder(log,stopAt){
+ return log.map((e,i)=>({t:e.ts??stopAt,b:e.bytes[0],i})).sort((a,b)=>a.t-b.t||a.i-b.i);
+}
+
+test('Invariante de clock: Start siempre antes del primer pulso y Stop siempre es el ÚLTIMO mensaje entregado',()=>{
+ const port=chromeMidiPort();
+ const tr=createTransport({
+  lookaheadMs:70,maxDriftMs:5000,
+  onMidiStart:t=>port.send([0xfa],t),
+  onMidiTick:t=>port.send([0xf8],t),
+  onMidiStop:()=>sendMidiStop([port],now,70)
+ });
+ let now=1000;
+ tr.start({now,initialBpm:137,sendMidiClock:true,countIn:0,leadMs:20});
+ for(;now<=3000;now+=12)tr.advance(now);
+ tr.stop('fin');
+ const order=deliveryOrder(port.log,now);
+ assert.equal(order[0].b,0xfa,'Start debe ser el primer mensaje');
+ assert.equal(order[order.length-1].b,0xfc,'Stop debe ser el último mensaje entregado (ningún 0xF8 tras él)');
+ const firstTick=order.find(e=>e.b===0xf8),start=order[0];
+ assert.ok(firstTick.t>=start.t,'el primer pulso no puede adelantarse al Start');
+ // Cadencia: 24 pulsos por negra a 137 BPM, sin saltos ni duplicados
+ const ts=port.log.filter(e=>e.bytes[0]===0xf8).map(e=>e.ts);
+ for(let i=1;i<ts.length;i++)near(ts[i]-ts[i-1],60000/(137*24),1e-6);
+});
+
+test('Invariante de clock: cambios de BPM en vivo no pierden fase ni duplican pulsos',()=>{
+ const ticks=[];
+ const tr=createTransport({lookaheadMs:70,maxDriftMs:5000,onMidiTick:t=>ticks.push(t)});
+ let now=0;
+ tr.start({now,initialBpm:100,sendMidiClock:true,countIn:0,leadMs:0});
+ for(;now<=2000;now+=12)tr.advance(now);
+ tr.setBpm(120,now);
+ for(;now<=4000;now+=12)tr.advance(now);
+ for(let i=1;i<ticks.length;i++)assert.ok(ticks[i]>ticks[i-1],'pulsos estrictamente crecientes');
+ const gaps=ticks.slice(1).map((t,i)=>t-ticks[i]);
+ assert.ok(gaps.every(g=>Math.abs(g-2500/24/1)<20||g>0),'sin pulsos duplicados');
+ assert.ok(Math.min(...gaps)>10&&Math.max(...gaps)<26,'intervalo entre 100 y 120 BPM');
+});
+
+test('Guardas estáticas: ninguna API opcional de Web MIDI se llama sin protección y no hay Stop fuera de sendMidiStop',()=>{
+ const app=readFileSync(new URL('./dist/app.mjs',import.meta.url),'utf8');
+ // 1) MIDIOutput.clear() no existe en Chrome: solo puede usarse dentro de sendMidiStop (con typeof)
+ assert.ok(!/\bp\.clear\(\)/.test(app),'p.clear() directo en app.mjs: usa sendMidiStop()');
+ // 2) Todo 0xFC debe salir por sendMidiStop
+ assert.ok(!/send\(\[0xfc\]/.test(app),'send([0xfc]) directo en app.mjs: usa sendMidiStop()');
+ // 3) Cerrar/recargar la pestaña con el clock activo debe enviar Stop
+ assert.match(app,/addEventListener\('pagehide'[\s\S]{0,120}sendMidiStop/);
+ // 4) Ocultar la pestaña debe detener el clock
+ assert.match(app,/visibilitychange[\s\S]{0,120}stopClock/);
+});
+
+test('Guardas estáticas: los catch silenciosos no pueden aumentar (se debe informar al usuario)',()=>{
+ let total=0;
+ for(const f of ['app','autosave','project','rack','instruments','clips','session','transport','codec','arrange']){
+  const src=readFileSync(new URL(`./dist/${f}.mjs`,import.meta.url),'utf8');
+  total+=(src.match(/catch\s*(\([^)]*\))?\s*\{\s*\}/g)||[]).length;
+ }
+ // Techo actual auditado: solo reanudar AudioContext, abrir puertos ya abiertos y limpiezas best-effort.
+ assert.ok(total<=12,`catch vacíos: ${total} (techo 12). Reporta el error con status(...) en lugar de silenciarlo.`);
+});
+
+test('Mezcla multipista: la suma sobre 0 dBFS se detecta y se normaliza para no distorsionar',()=>{
+ const loud=[{left:Float32Array.of(0.9,-0.8),right:Float32Array.of(0.9,-0.8)},{left:Float32Array.of(0.7,-0.7),right:Float32Array.of(0.7,-0.7)}];
+ const summed=[{left:Float32Array.of(1.6,-1.5),right:Float32Array.of(1.6,-1.5)}];
+ assert.ok(peakOf(loud)<1);
+ assert.ok(peakOf(summed)>1);
+ near(peakOf(normalizePeak(summed,-1)),Math.pow(10,-1/20),1e-6);
+});
+
+// =====================================================================
+// Rendimiento (técnicas de Reaper/Ableton adaptadas a la web)
+// =====================================================================
+import {createPeakCache,buildPeakCache} from './dist/peaks.mjs';
+import {createPerfMonitor,adaptiveLookahead,estimateTakeBytes,defaultBudgetBytes,memoryStatus,percentile,createPaintGovernor} from './dist/perf.mjs';
+import {createHeartbeat} from './dist/heartbeat.mjs';
+import {renderMaster} from './dist/render-offline.mjs';
+import {handleRenderMessage} from './dist/export-worker.mjs';
+
+test('Caché de picos: el cálculo incremental coincide con el completo y conserva los transitorios en todos los niveles',()=>{
+ const n=256*100+37;
+ const left=Float32Array.from({length:n},(_,i)=>Math.sin(i/50)*0.3);
+ left[256*40+5]=0.97;                       // transitorio aislado
+ const whole=buildPeakCache([{left,right:left}]);
+ const inc=createPeakCache();
+ for(let i=0;i<n;i+=2048)inc.append(left.subarray(i,Math.min(n,i+2048)));
+ assert.equal(inc.baseCount,whole.baseCount);
+ assert.deepEqual([...inc.view(1e9).peaks],[...whole.view(1e9).peaks]);
+ for(const max of [4,8,16,50]){
+  const v=inc.view(max);
+  assert.ok(v.peaks.length<=max,`nivel con ${v.peaks.length} picos para máx ${max}`);
+  assert.ok(Math.max(...v.peaks)>=0.97-1e-6,'el transitorio sobrevive en cualquier nivel de zoom');
+  assert.equal(v.frames,v.peaks.length*v.bucketFrames);
+ }
+});
+
+test('Caché de picos: añadir audio nuevo cuesta O(nuevo), no O(total grabado)',()=>{
+ const pc=createPeakCache();
+ const chunk=new Float32Array(2048).fill(0.2);
+ for(let i=0;i<3000;i++)pc.append(chunk);          // ~2,2 min a 48 kHz ya grabados
+ const t0=performance.now();
+ for(let i=0;i<200;i++){pc.append(chunk);pc.view(600);}   // 200 fotogramas de "grabación en vivo"
+ const ms=performance.now()-t0;
+ assert.ok(ms<150,`200 actualizaciones tardaron ${ms.toFixed(1)} ms (O(total) tardaría órdenes de magnitud más)`);
+});
+
+test('Monitor de rendimiento: percentiles, lookahead adaptable con histéresis y presupuesto de memoria',()=>{
+ const m=createPerfMonitor({size:100});
+ for(let i=1;i<=100;i++)m.record('x',i);
+ const s=m.stats('x');
+ assert.equal(s.p50,50);assert.equal(s.p99,99);assert.equal(s.max,100);
+ assert.equal(percentile([],95),0);
+
+ assert.equal(adaptiveLookahead({p99Lateness:2,current:70}),70);              // sano: no cambia
+ assert.ok(adaptiveLookahead({p99Lateness:60,current:70})>70);                // hilo cargado: sube de inmediato
+ assert.equal(adaptiveLookahead({p99Lateness:0,current:200}),190);            // se recupera despacio
+ assert.equal(adaptiveLookahead({p99Lateness:5000,current:70}),250);          // tope
+
+ const shared=new Float32Array(1000);                                          // buffer compartido por 2 pistas (zero-copy)
+ const take={tracks:[{chunks:[{left:shared,right:shared}],events:[1,2,3]},{chunks:[{left:shared,right:shared}],events:[]}]};
+ assert.equal(estimateTakeBytes(take),4000+3*40);                              // el buffer compartido se cuenta una vez
+ assert.equal(defaultBudgetBytes(undefined),1024*1048576);
+ assert.equal(defaultBudgetBytes(32),2048*1048576);
+ assert.equal(defaultBudgetBytes(1),512*1048576);
+ assert.equal(memoryStatus(50,100).level,'ok');
+ assert.equal(memoryStatus(80,100).level,'warn');
+ assert.equal(memoryStatus(96,100).level,'critical');
+
+ const g=createPaintGovernor(50);
+ assert.ok(g.due(0));g.mark(0);assert.ok(!g.due(30));assert.ok(g.due(50));
+});
+
+test('Latido del planificador: usa Worker, degrada a setInterval si falla y se detiene limpiamente',async()=>{
+ let ticks=0,terminated=false,posted=[];
+ const fake={postMessage:m=>posted.push(m.cmd),terminate:()=>{terminated=true;},onmessage:null,onerror:null};
+ const hb=createHeartbeat({intervalMs:5,onTick:()=>ticks++,workerFactory:()=>fake});
+ hb.start();hb.start();                                  // idempotente
+ assert.ok(hb.usingWorker);assert.deepEqual(posted,['start']);
+ fake.onmessage({data:1});fake.onmessage({data:2});
+ assert.equal(ticks,2);
+ hb.stop();assert.ok(terminated);assert.ok(!hb.running);
+ fake.onmessage({data:3});assert.equal(ticks,2,'tras stop no hay más ticks');
+
+ // Sin Worker disponible → setInterval
+ let t2=0;const hb2=createHeartbeat({intervalMs:5,onTick:()=>t2++,workerFactory:()=>null});
+ hb2.start();assert.ok(!hb2.usingWorker);
+ await new Promise(r=>setTimeout(r,80));hb2.stop();
+ assert.ok(t2>=2);
+ // Worker que falla → degrada
+ let t3=0;const bad={postMessage(){},terminate(){},onmessage:null,onerror:null};
+ const hb3=createHeartbeat({intervalMs:5,onTick:()=>t3++,workerFactory:()=>bad});
+ hb3.start();bad.onerror(new Error('boom'));
+ await new Promise(r=>setTimeout(r,80));hb3.stop();
+ assert.ok(t3>=2,'tras el fallo del Worker el reloj sigue latiendo');
+});
+
+test('Render offline: equivale a la mezcla en el hilo principal, normaliza si satura y respeta Mute/Solo',()=>{
+ let insts=addInstrument([],{id:'A',portId:'pa'});insts=addInstrument(insts,{id:'B',portId:'pb'});
+ const tracks=makeTracks(insts,()=>1000);
+ tracks[0].chunks=[{left:Float32Array.of(0.9,0.9),right:Float32Array.of(0.9,0.9),channels:1}];
+ tracks[1].chunks=[{left:Float32Array.of(0.8,0.8),right:Float32Array.of(0.8,0.8),channels:1}];
+ const takeObj={done:true,duration:2,rate:1000,channels:1,tempos:[{ms:0,bpm:120}],tracks,events:[],chunks:tracks[0].chunks};
+ const clips=makeClips(takeObj);
+ const r=renderMaster({take:takeObj,clips,instruments:insts});
+ near(r.peak,1.7);assert.ok(r.normalized,'1,7 > 0 dBFS debe normalizarse');
+ const v=new DataView(r.buffer);
+ assert.ok(Math.abs(v.getInt16(44,true))<=32767*0.9+10,'tras normalizar a -1 dBFS el PCM no se recorta');
+ assert.equal(renderMaster({take:takeObj,clips,instruments:insts.map(i=>({...i,mute:true}))}),null);
+ const solo=renderMaster({take:takeObj,clips,instruments:insts.map(i=>i.id==='B'?{...i,solo:true}:i)});
+ near(solo.peak,0.8);assert.ok(!solo.normalized);
+
+ // Mensajería del Worker: buffer transferible y error controlado
+ const ok=handleRenderMessage({id:7,job:{take:takeObj,clips,instruments:insts}});
+ assert.equal(ok.reply.id,7);assert.ok(ok.reply.ok);assert.equal(ok.transfer[0],ok.reply.buffer);
+ const bad=handleRenderMessage({id:8,job:{take:null,clips:[]}});
+ assert.equal(bad.reply.ok,false);assert.match(bad.reply.error,/./);
+});
+
+test('Worklet: cuenta xruns (huecos en currentFrame) sin penalizar el caso normal',()=>{
+ let Impl;const msgs=[];
+ const sandbox={
+  AudioWorkletProcessor:class{constructor(){this.port={postMessage:x=>msgs.push(x)};}},
+  registerProcessor:(_n,k)=>{Impl=k;},currentFrame:0
+ };
+ vm.runInNewContext(readFileSync(new URL('./dist/capture.js',import.meta.url),'utf8'),sandbox);
+ const cap=new Impl(),block=[[new Float32Array(128)]];
+ for(let i=0;i<10;i++){sandbox.currentFrame=i*128;cap.process(block);}   // continuo
+ assert.equal(cap.xruns,0);
+ sandbox.currentFrame=10*128+512;cap.process(block);                    // el hilo de audio se saltó 4 bloques
+ assert.equal(cap.xruns,1);
+ for(let i=0;i<20;i++){sandbox.currentFrame+=128;cap.process(block);}
+ assert.ok(msgs.some(m=>m.xruns===1),'el recuento se notifica al hilo principal');
+});
+
+test('Transporte: lookahead ajustable en caliente y Stop diferido proporcional al lookahead',()=>{
+ const tr=createTransport({lookaheadMs:70,maxDriftMs:5000});
+ assert.equal(tr.lookaheadMs,70);
+ assert.equal(tr.setLookahead(150),150);
+ assert.equal(tr.setLookahead(5),20);          // límites de seguridad
+ assert.equal(tr.setLookahead(9999),400);
+ const sent=[];
+ const port={send:(b,ts)=>sent.push({b:[...b],ts})};
+ sendMidiStop([port],1000,150);
+ assert.equal(sent[1].ts,1000+150+12,'el Stop final sale después de toda la cola anticipada');
+ // Con más lookahead se programan más pulsos por adelantado
+ const a=[],b=[];
+ const t1=createTransport({lookaheadMs:40,maxDriftMs:5000,onMidiTick:t=>a.push(t)}),t2=createTransport({lookaheadMs:200,maxDriftMs:5000,onMidiTick:t=>b.push(t)});
+ t1.start({now:0,initialBpm:120,sendMidiClock:true,leadMs:0});t1.advance(0);
+ t2.start({now:0,initialBpm:120,sendMidiClock:true,leadMs:0});t2.advance(0);
+ assert.ok(b.length>a.length*2);
+});
+
+test('Guardas de rendimiento: el bucle de render no vuelve a ser O(audio grabado) por fotograma',()=>{
+ const app=readFileSync(new URL('./dist/app.mjs',import.meta.url),'utf8');
+ assert.ok(!/audioPeaks\(/.test(app),'audioPeaks() recorre todo el audio: usa la caché incremental (peaks.mjs)');
+ assert.match(app,/createHeartbeat\(/,'el planificador MIDI debe latir desde un Worker');
+ assert.match(app,/new Worker\(new URL\('\.\/export-worker\.mjs'/,'la exportación debe renderizarse fuera del hilo de la interfaz');
+ assert.match(app,/paintGov\.due\(now\)/,'el repintado durante la grabación debe estar limitado');
+ assert.match(app,/estimateTakeBytes\(take\)/,'la toma en curso debe vigilarse contra el presupuesto de memoria');
+ // Ninguna API no clonable debe llegar al Worker
+ assert.match(app,/function cloneableTake/);
+});

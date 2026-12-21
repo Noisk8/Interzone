@@ -230,7 +230,7 @@ export function routeMidiEvent(tracks, portId, ms, rawBytes, limit = 100000) {
   return count;
 }
 
-export function routeAudioChunk(tracks, deviceKey, chunk) {
+export function routeAudioChunk(tracks, deviceKey, chunk, onChunk = null) {
   let count = 0;
   for (const t of tracks) {
     if (t.armed === false) continue;
@@ -238,6 +238,7 @@ export function routeAudioChunk(tracks, deviceKey, chunk) {
       const c = pickChannel(chunk, t.audioChannel);
       t.chunks.push(c);
       t.channels = Math.max(t.channels, c.channels);
+      if (onChunk) onChunk(t, c);
       count++;
     }
   }

@@ -24,7 +24,7 @@ La franja superior reúne la identidad de la estación, el estado del motor de r
 | Elemento | Uso |
 | --- | --- |
 | **IZ / INTERZONE** | Marca de la estación local de MIDI y audio. |
-| **Estado del motor WASM** | Muestra si el motor `clock.wasm` está cargando, listo o activo (p. ej. `Detenido · Motor WASM listo`). |
+| **Estado del motor WASM y Rendimiento** | Muestra si `clock.wasm` está listo/activo y, justo debajo, el medidor de rendimiento en tiempo real (**coste de UI**, **jitter p99** del planificador, **lookahead** adaptable, **xruns** del `AudioWorklet` y consumo de **RAM** frente al presupuesto). |
 | **COMPÁS / PULSO · 4/4** | Contador de posición (`01.01`) que avanza durante la reproducción, el clock o la grabación. |
 | **TEMPO BPM** | Define el tempo del transporte unificado (`dist/transport.mjs`), actualizando en vivo tanto el MIDI Clock como el metrónomo y el mapa de tempo (rango `30` a `300`, paso `0.1`). |
 | **▶ Iniciar clock** | Envía MIDI Clock (`24 PPQN`) y mensaje **Start** (`0xFA`) por todas las salidas de reloj marcadas. |

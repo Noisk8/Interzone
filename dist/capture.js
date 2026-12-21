@@ -4,6 +4,7 @@ class Capture extends AudioWorkletProcessor {
   this.active=false;this.n=0;this.skip=0;
   this.left=new Float32Array(2048);this.right=new Float32Array(2048);
   this.peak=0;this.i=0;this.channels=1;
+  this.lastFrame=-1;this.xruns=0;
   this.port.onmessage=({data})=>{
    if(data.cmd==='start'){
     this.id=data.id;this.channels=1;this.n=0;
@@ -24,6 +25,11 @@ class Capture extends AudioWorkletProcessor {
  }
  process(inputs){
   const [l,r]=inputs[0]||[];if(!l)return true;
+  // Detección de xruns: el hilo de audio debe avanzar exactamente un bloque por llamada.
+  if(typeof currentFrame==='number'){
+   if(this.lastFrame>=0&&currentFrame!==this.lastFrame+l.length)this.xruns++;
+   this.lastFrame=currentFrame;
+  }
   if(this.active)this.channels=Math.max(this.channels,r?2:1);
   for(let i=0;i<l.length;i++){
    const b=r?r[i]:l[i];
@@ -34,7 +40,7 @@ class Capture extends AudioWorkletProcessor {
     if(this.n>=2048)this.flush();
    }
   }
-  if(++this.i>=20){this.port.postMessage({peak:this.peak});this.peak=0;this.i=0;}
+  if(++this.i>=20){this.port.postMessage({peak:this.peak,xruns:this.xruns});this.peak=0;this.i=0;}
   return true;
  }
 }

@@ -8,9 +8,46 @@ export function defaultClockMs(bpm) {
   return 60000 / (bpm * PPQN);
 }
 
+// Envía MIDI Stop (0xFC) de forma segura en navegadores sin MIDIOutput.clear() (como Chrome/Chromium),
+// emitiendo 0xFC inmediato y un 0xFC final tras vaciar la cola lookahead (70 ms) de pulsos 0xF8 pendientes.
+export function sendMidiStop(outputs, now = 0, lookaheadMs = 70) {
+  let sent = 0;
+  for (const p of outputs || []) {
+    if (!p) continue;
+    try { if (typeof p.clear === 'function') p.clear(); } catch {}
+    try {
+      p.send([0xfc]);
+      if (Number.isFinite(now) && now > 0) {
+        p.send([0xfc], now + lookaheadMs + 12);
+      }
+      sent++;
+    } catch {}
+  }
+  return sent;
+}
+
+// Detecta mensaje MIDI Stop (0xFC) o MMC Stop (F0 7F id 06 01 F7) enviado desde el botón Stop físico de un controlador.
+export function isHardwareStopMessage(raw) {
+  if (!raw || !raw.length) return false;
+  for (let i = 0; i < raw.length; i++) {
+    if ((raw[i] & 0xff) === 0xfc) return true;
+    if (
+      i + 5 < raw.length &&
+      (raw[i] & 0xff) === 0xf0 &&
+      (raw[i + 1] & 0xff) === 0x7f &&
+      (raw[i + 3] & 0xff) === 0x06 &&
+      (raw[i + 4] & 0xff) === 0x01 &&
+      (raw[i + 5] & 0xff) === 0xf7
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function createTransport({
   clockMs = defaultClockMs,
-  lookaheadMs = 70,
+  lookaheadMs: initialLookaheadMs = 70,
   maxDriftMs = 24,
   onMidiStart = () => {},
   onMidiTick = () => {},
@@ -21,6 +58,7 @@ export function createTransport({
   onCountInDone = () => {},  // Se emite únicamente cuando el reloj alcanza now >= zeroMs (sin adelanto de 70 ms)
   onDrift = () => {},
 } = {}) {
+  let lookaheadMs = initialLookaheadMs;
   let active = false;
   let midiClock = false;
   let bpm = 120;
@@ -61,7 +99,7 @@ export function createTransport({
     tempos = [{ ms: 0, bpm }];
     active = true;
     if (scheduledZero) {
-      if (midiClock) onMidiStart(nextMs);
+      if (midiClock) onMidiStart(Math.max(now, zeroMs - 1));
       onScheduleZero(zeroMs);
     }
   }
@@ -110,7 +148,7 @@ export function createTransport({
           scheduledZero = true;
           zeroMs = t;
           tempos = [{ ms: 0, bpm }];
-          if (midiClock) onMidiStart(t);
+          if (midiClock) onMidiStart(Math.max(now, t - 1));
           onScheduleZero(zeroMs);
         }
         if (midiClock) onMidiTick(t, tick);
@@ -149,6 +187,8 @@ export function createTransport({
     stop,
     setBpm,
     inCountInAt,
+    setLookahead(ms) { if (Number.isFinite(ms)) lookaheadMs = Math.max(20, Math.min(400, ms)); return lookaheadMs; },
+    get lookaheadMs() { return lookaheadMs; },
     get active() { return active; },
     get midiClock() { return midiClock; },
     get bpm() { return bpm; },
