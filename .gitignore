@@ -1,0 +1,31 @@
+# Configuración y skills de agentes locales
+.agents/
+.agent/
+AGENTS.md
+skills/
+
+# Sesiones y exportaciones locales del usuario
+*.zone
+*.wav
+*.mid
+*.midi
+
+# Variables de entorno y credenciales
+.env
+.env.*
+
+# Archivos del sistema y editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*.bak
+*.tmp
+*.log
+
+# Dependencias / cachés si llegan a generarse
+node_modules/
+__pycache__/
+*.pyc
