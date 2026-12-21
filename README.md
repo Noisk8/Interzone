@@ -66,12 +66,34 @@ También hay botones equivalentes en la barra de herramientas (**Mover**, **Inic
 
 ## Formato de sesión `.zone`
 
-El botón **↓ Guardar .zone** descarga un archivo binario (versión 1) sin pérdida que conserva el proyecto completo, y **↑ Importar .zone** lo restaura:
+El botón **↓ Guardar .zone** descarga un archivo binario (versión `1`) sin pérdida definido en [`dist/session.mjs`](./dist/session.mjs), y **↑ Importar .zone** lo valida y restaura:
 
-1. `[0..3]` Magic ASCII `"ZONE"`.
-2. `[4..7]` `uint32 LE` con la longitud de la cabecera JSON.
-3. `[8..8+N)` JSON UTF-8 con `version`, `name`, `savedAt`, `bpm`, metadatos de `take` (`duration`, `rate`, `channels`, `events`, `tempos`, `frames`) y `clips`.
-4. `[8+N..)` Audio PCM `Float32` LE (canal izquierdo y, si es estéreo, canal derecho).
+### Estructura binaria
+
+| Offset (bytes) | Tipo | Contenido |
+| --- | --- | --- |
+| `0..3` | ASCII (4 bytes) | Magic `"ZONE"` (`0x5A 0x4F 0x4E 0x45`) |
+| `4..7` | `uint32 LE` | Longitud `N` en bytes de la cabecera JSON |
+| `8..8+N` | UTF-8 | Cabecera JSON con los metadatos de la sesión |
+| `8+N..` | `Float32 LE` | Audio PCM (solo si `take.frames > 0`): canal izquierdo (`frames * 4` bytes) y, si `take.channels === 2`, canal derecho (`frames * 4` bytes). En mono, al importar se duplica el canal izquierdo. |
+
+### Metadatos de la cabecera JSON
+
+| Campo | Tipo | Descripción |
+| --- | --- | --- |
+| `version` | `number` | Versión del formato (`1`). |
+| `name` | `string` | Nombre de la sesión (por defecto `"Sesión INTERZONE"`). |
+| `savedAt` | `string` | Fecha y hora de guardado en formato ISO-8601 (`new Date().toISOString()`). |
+| `bpm` | `number` | Tempo actual de la sesión (por defecto `120`). |
+| `take` | `object \| null` | Toma de audio/MIDI (`null` si la sesión no tiene toma). |
+| `take.demo` | `boolean` | `true` si la toma proviene de la demo simulada. |
+| `take.duration` | `number` | Duración total de la toma en milisegundos. |
+| `take.rate` | `number` | Frecuencia de muestreo en Hz (por defecto `48000`). |
+| `take.channels` | `1 \| 2` | Número de canales de audio (`1` mono, `2` estéreo). |
+| `take.events` | `{ ms, bytes }[]` | Eventos MIDI originales con marca de tiempo relativa en ms y bytes MIDI. |
+| `take.tempos` | `{ ms, bpm }[]` | Mapa de tempos de la toma. |
+| `take.frames` | `number` | Cantidad de muestras por canal en el bloque PCM (`0` si no hay audio). |
+| `clips` | `object[]` | Clips del arreglo: `{ id, kind: "midi" \| "audio", start, srcStart, srcEnd }`, donde `start` está en negras (*beats*) y `srcStart`/`srcEnd` en ms de la toma fuente. |
 
 ## Checklist de hardware (SMK‑37 Pro y dos FM‑1)
 
