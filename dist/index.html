@@ -1,17 +1,22 @@
 <!doctype html>
 <html lang="es">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>INTERZONE · Estación MIDI y audio</title><meta name="description" content="Estación local de grabación y sincronía para sintetizadores."><link rel="stylesheet" href="./daw.css"></head>
+<title>INTERZONE · Estación MIDI y audio</title><meta name="description" content="Estación local multipista de grabación y sincronía para sintetizadores."><link rel="stylesheet" href="./daw.css"></head>
 <body><main class="shell">
 <header class="top"><div class="brand"><span class="logo" aria-hidden="true">IZ</span><div><h1>INTERZONE</h1><p>Estación MIDI y audio</p></div></div><output id="transport" class="engine" role="status">Cargando motor WASM</output></header>
 <section class="transport" aria-label="Transporte">
   <div class="counter"><output id="position" aria-label="Compás y pulso">01.01</output><small>COMPÁS / PULSO · 4/4</small></div>
   <div class="control"><label for="bpm">TEMPO <span>BPM</span></label><input type="number" id="bpm" min="30" max="300" step="0.1" value="120"></div>
-  <div class="transport-group"><button id="start">▶ Iniciar clock</button><button id="stop" disabled>■ Detener clock</button></div>
+  <div class="transport-group"><button id="start">▶ Iniciar clock</button><button id="stop" disabled>■ Detener clock</button><button id="panic" type="button" title="Enviar All Notes Off / All Sound Off a todas las salidas MIDI">! Pánico</button></div>
   <div class="transport-group"><button id="record" class="primary">● Grabar toma</button><button id="end" disabled>■ Detener toma</button></div>
+  <div class="transport-group"><button id="metro" type="button" aria-pressed="false">♩ Metrónomo</button><label class="snap" title="Cuenta regresiva de 1 compás antes de grabar"><input type="checkbox" id="countin"> Cuenta 1c</label></div>
+</section>
+<section class="instruments-panel" aria-labelledby="instruments-title">
+  <div class="inst-top"><div><p class="kicker">01 · RACK MULTI-INSTRUMENTO</p><h2 id="instruments-title">MIDIs activos <span id="inst-count" class="inst-count">1/10</span></h2></div><button id="inst-add" type="button">+ Añadir instrumento</button></div>
+  <div id="inst-list" class="inst-list" aria-live="polite"></div>
 </section>
 <section class="session" aria-labelledby="arrangement-title">
- <div class="section-top"><div><p class="kicker">00 · SESIÓN LOCAL</p><h2 id="arrangement-title">Arreglo</h2></div><div class="actions"><button id="demo">Cargar demo</button><button id="play" disabled>▶ Escuchar audio</button><button id="pause" disabled>❚❚ Pausar audio</button><div class="zoom"><label for="zoom">Zoom</label><input id="zoom" type="range" min="52" max="164" step="4" value="88"></div></div></div>
+ <div class="section-top"><div><p class="kicker">00 · SESIÓN LOCAL</p><h2 id="arrangement-title">Arreglo</h2></div><div class="actions"><button id="demo">Cargar demo</button><button id="play" disabled>▶ Escuchar audio</button><button id="pause" disabled>❚❚ Pausar audio</button><button id="loop" type="button" aria-pressed="false" title="Repetir audio en bucle">↻ Bucle</button><div class="zoom"><label for="zoom">Zoom</label><input id="zoom" type="range" min="52" max="164" step="4" value="88"></div></div></div>
 <div class="clip-tools" role="toolbar" aria-label="Edición de clips">
   <label class="snap"><input type="checkbox" id="snap" checked> Ajustar a negra</label>
   <button id="undo" disabled aria-keyshortcuts="Control+Z">↶ Deshacer</button><button id="redo" disabled aria-keyshortcuts="Control+Y">↷ Rehacer</button><button id="reset-clip" disabled>Restablecer recorte</button>
@@ -25,10 +30,10 @@
  <div class="viewport" tabindex="0" aria-label="Línea de tiempo; desplázate para ver más compases">
   <div class="arrangement" id="arrangement">
    <div class="track-head ruler-head">PISTAS</div><div class="ruler" id="ruler" aria-label="Regla de compases"></div>
-   <div class="track-head midi-head"><small>01 / MIDI</small><strong>Notas MIDI</strong><span id="midi-track">Sin entrada</span><output class="lcd" id="midi-lcd">NOTAS 000 · CLIP —</output></div>
-   <div class="lane midi-lane" id="midi-lane"><canvas id="notes" aria-hidden="true"></canvas><span id="midi-empty" class="empty">Las notas aparecerán aquí.</span></div>
-   <div class="track-head audio-head"><small>02 / AUDIO</small><strong>Entrada de línea</strong><span id="audio-track">Sin entrada</span><output class="lcd" id="audio-lcd">AUDIO — · CLIP —</output><meter id="level" max="1" value="0" aria-label="Nivel de entrada"></meter></div>
-   <div class="lane audio-lane" id="audio-lane"><canvas id="wave" aria-hidden="true"></canvas><span id="audio-empty" class="empty">La forma de onda aparecerá aquí.</span></div>
+   <div class="track-head midi-head" id="midi-head"><small id="midi-tag">MIDI 01</small><strong id="midi-title">Instrumento 01</strong><span id="midi-track">Sin entrada</span><output class="lcd" id="midi-lcd">NOTAS 000 · SIN CLIP</output></div>
+   <div class="lane midi-lane" id="midi-lane"><canvas id="notes" aria-hidden="true"></canvas><span id="midi-empty" class="empty">Las notas de MIDI 01 aparecerán aquí.</span></div>
+   <div class="track-head audio-head pair-end" id="audio-head"><small id="audio-tag">AUDIO 01</small><strong id="audio-title">Instrumento 01</strong><span id="audio-track">Sin entrada</span><output class="lcd" id="audio-lcd">— · SIN CLIP</output><meter id="level" max="1" value="0" aria-label="Nivel de entrada"></meter><button id="clip-latch" type="button" hidden title="Clic para restablecer indicador de saturación">CLIP</button></div>
+   <div class="lane audio-lane pair-end" id="audio-lane"><canvas id="wave" aria-hidden="true"></canvas><span id="audio-empty" class="empty">La forma de onda de AUDIO 01 aparecerá aquí.</span></div>
    <div id="playhead" aria-hidden="true"></div>
   </div>
  </div>
@@ -36,10 +41,10 @@
 </section>
 <div class="bottom">
  <details class="drawer" id="devices"><summary>Dispositivos y ruteo</summary><div class="device-grid">
-  <section><h3>MIDI</h3><button id="midi">Detectar dispositivos</button><label for="input">Entrada de notas</label><select id="input"><option value="">Sin entrada MIDI</option></select><label>Salidas de reloj</label><div id="ports">Conecta USB MIDI o una interfaz.</div><output id="message">Sin actividad MIDI</output></section>
-  <section><h3>Audio</h3><button id="audio">Habilitar audio</button><label for="device">Entrada de la interfaz</label><select id="device" disabled></select><p id="audioinfo">Conecta las salidas de línea a una interfaz de audio.</p><p id="peak">Sin señal</p></section>
+  <section><h3>MIDI</h3><button id="midi">Detectar dispositivos</button><label for="input">Entrada de notas (Instrumento 01)</label><select id="input"><option value="">Sin entrada MIDI</option></select><label>Salidas de reloj</label><div id="ports">Conecta USB MIDI o una interfaz.</div><output id="message">Sin actividad MIDI</output></section>
+  <section><h3>Audio</h3><button id="audio">Habilitar audio</button><label for="device">Entrada de la interfaz (Instrumento 01)</label><select id="device" disabled></select><label for="latency">Compensación de latencia (ms)</label><input type="number" id="latency" min="-250" max="250" step="1" value="0"><p id="audioinfo">Conecta las salidas de línea a una interfaz de audio.</p><p id="peak">Sin señal</p></section>
  </div></details>
- <section class="exports" aria-label="Exportar grabación y sesión"><h3>Sesión y exportación</h3><button id="mid" disabled>↓ MIDI</button> <button id="wav" disabled>↓ WAV</button> <button id="save-zone">↓ Guardar .zone</button> <button id="load-zone">↑ Importar .zone</button><input id="zone-file" type="file" accept=".zone" hidden></section>
+ <section class="exports" aria-label="Exportar grabación y sesión"><h3>Sesión y exportación</h3><button id="mid" disabled>↓ MIDI</button> <button id="wav" disabled>↓ WAV</button> <label class="snap" title="Normaliza el pico máximo a -1 dBFS al exportar WAV"><input type="checkbox" id="norm-wav"> Norm. -1 dB</label> <button id="save-zone">↓ Guardar .zone</button> <button id="load-zone">↑ Importar .zone</button><input id="zone-file" type="file" accept=".zone" hidden></section>
 </div>
 <section class="memmap" aria-labelledby="memmap-title">
  <h2 id="memmap-title">Mapa de sesión</h2>
@@ -54,6 +59,6 @@
  </tbody></table>
 </section>
 <output id="status" role="status"></output>
-<footer>Máximo 5 min por toma. Mantén esta pestaña visible mientras envías clock. Descarga tu toma antes de cerrar.</footer>
+<footer>Máximo 5 min por toma. Mantén esta pestaña visible mientras envías clock. Autoguardado local activo; exporta .zone para respaldo externo.</footer>
 <audio id="player" preload="metadata"></audio>
 </main><script type="module" src="./app.mjs"></script></body></html>

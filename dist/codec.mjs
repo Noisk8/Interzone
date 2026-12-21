@@ -1,9 +1,29 @@
-export function wav(chunks,rate,channels){
+export function normalizePeak(chunks,targetDb=-1){
+ let peak=0;
+ for(const c of chunks){
+  for(let i=0;i<c.left.length;i++){const a=Math.abs(c.left[i]);if(a>peak)peak=a;}
+  if(c.right)for(let i=0;i<c.right.length;i++){const a=Math.abs(c.right[i]);if(a>peak)peak=a;}
+ }
+ if(peak<=0)return chunks;
+ const gain=Math.pow(10,targetDb/20)/peak;
+ return chunks.map(c=>({
+  ...c,
+  left:c.left.map(v=>v*gain),
+  right:c.right?c.right.map(v=>v*gain):undefined
+ }));
+}
+export function wav(chunks,rate,channels,fadeMs=0){
  const frames=chunks.reduce((n,c)=>n+c.left.length,0), b=new ArrayBuffer(44+frames*channels*2),d=new DataView(b);
  const label=(at,s)=>[...s].forEach((c,i)=>d.setUint8(at+i,c.charCodeAt(0)));
  label(0,'RIFF');d.setUint32(4,b.byteLength-8,true);label(8,'WAVE');label(12,'fmt ');d.setUint32(16,16,true);d.setUint16(20,1,true);d.setUint16(22,channels,true);d.setUint32(24,rate,true);d.setUint32(28,rate*channels*2,true);d.setUint16(32,channels*2,true);d.setUint16(34,16,true);label(36,'data');d.setUint32(40,b.byteLength-44,true);
- let p=44;const s=v=>{v=Math.min(1,Math.max(-1,v));d.setInt16(p,v<0?v*32768:v*32767,true);p+=2;};
- for(const c of chunks){for(let i=0;i<c.left.length;i++){s(c.left[i]);if(channels===2)s(c.right[i]);}}
+ const fadeFrames=fadeMs>0?Math.min(Math.floor(rate*fadeMs/1000),Math.floor(frames/2)):0;
+ let p=44,idx=0;
+ const s=v=>{v=Math.min(1,Math.max(-1,v));d.setInt16(p,v<0?v*32768:v*32767,true);p+=2;};
+ for(const c of chunks){for(let i=0;i<c.left.length;i++,idx++){
+  let g=1;
+  if(fadeFrames>0){if(idx<fadeFrames)g=idx/fadeFrames;else if(idx>=frames-fadeFrames)g=(frames-1-idx)/fadeFrames;}
+  s(c.left[i]*g);if(channels===2)s(c.right[i]*g);
+ }}
  return b;
 }
 function vlq(n){const a=[n&127];while((n>>>=7))a.unshift((n&127)|128);return a;}

@@ -26,13 +26,31 @@ La franja superior reúne la identidad de la estación, el estado del motor de r
 | **IZ / INTERZONE** | Marca de la estación local de MIDI y audio. |
 | **Estado del motor WASM** | Muestra si el motor `clock.wasm` está cargando, listo o activo (p. ej. `Detenido · Motor WASM listo`). |
 | **COMPÁS / PULSO · 4/4** | Contador de posición (`01.01`) que avanza durante la reproducción, el clock o la grabación. |
-| **TEMPO BPM** | Define el tempo del clock externo y del mapa de tempo de la sesión (rango `30` a `300`, paso `0.1`). |
+| **TEMPO BPM** | Define el tempo del transporte unificado (`dist/transport.mjs`), actualizando en vivo tanto el MIDI Clock como el metrónomo y el mapa de tempo (rango `30` a `300`, paso `0.1`). |
 | **▶ Iniciar clock** | Envía MIDI Clock (`24 PPQN`) y mensaje **Start** (`0xFA`) por todas las salidas de reloj marcadas. |
 | **■ Detener clock** | Detiene el reloj y envía **Stop** (`0xFC`). |
-| **● Grabar toma** | Inicia una toma sincronizada de notas MIDI y audio de línea (máximo **5 minutos** por toma). |
-| **■ Detener toma** | Finaliza la grabación actual y deja la toma lista para editar y exportar. |
+| **! Pánico** | Envía **All Sound Off** (`CC 120`) y **All Notes Off** (`CC 123`) en los 16 canales a todas las salidas MIDI conectadas. |
+| **● Grabar toma** | Inicia una toma multipista sincronizada de MIDI expresivo (notas, Sustain `CC 64`, CCs, Pitch Bend, Aftertouch, Program Change) y audio por pista (máximo **5 minutos** por toma). |
+| **■ Detener toma** | Finaliza la grabación actual (o cancela la cuenta regresiva) y autoguarda la sesión localmente. |
+| **♩ Metrónomo** | Activa o desactiva un clic Web Audio sincronizado al reloj de `24 PPQN` (acentuado en el pulso 1 de cada compás y adaptable en vivo a cambios de BPM). |
+| **Cuenta 1c** | Si está marcado, reproduce una cuenta regresiva de 1 compás (`1/4` a `4/4`) gobernada por el transporte antes de iniciar la grabación. |
 
-## 3. Barra de herramientas del arreglo y edición de clips
+## 3. Rack Multi-Instrumento y Barra de herramientas de clips
+
+![Rack Multi-Instrumento (MIDIs activos) y pistas consecutivas MIDI 01 / AUDIO 01 y MIDI 02 / AUDIO 02](./docs/screenshots/interzone-multipista.png)
+
+### Rack de MIDIs activos (hasta 10 instrumentos con pistas consecutivas)
+
+Sobre el arreglo se encuentra el panel **MIDIs activos** (`01 · RACK MULTI-INSTRUMENTO`), conectado directamente al motor multipista ([`dist/instruments.mjs`](./dist/instruments.mjs)):
+
+- Pulsa **`+ Añadir instrumento`** para agregar hasta **10 instrumentos** (`10/10`), asignando automáticamente el siguiente puerto MIDI libre y un **color único**.
+- Cada instrumento genera en el arreglo **su par consecutivo de pistas con el mismo código de color**: **`MIDI 01` + `AUDIO 01`**, **`MIDI 02` + `AUDIO 02`**, …, hasta **`MIDI 10` + `AUDIO 10`**.
+- Controles reales por tarjeta (vinculados por **identificador permanente `instId`** en [`dist/project.mjs`](./dist/project.mjs) y [`dist/rack.mjs`](./dist/rack.mjs), de modo que reordenar o eliminar instrumentos nunca mezcla ni intercambia grabaciones):
+  - **LED en vivo y monitor de mensajes**: parpadea con el color del instrumento al recibir notas, `CC 64` (Sustain), Pitch Bend, Aftertouch o Program Change.
+  - **`●` Armar / `M` Mute / `S` Solo / `VOL` / `↑` `↓`**: arma la grabación por instrumento, controla la mezcla y permite **reordenar visualmente** las pistas sin perder identidad.
+  - **`MIDI N · Entrada` + `Canal`**: escucha simultáneamente **múltiples puertos USB MIDI** (o `Todas (*)`) con filtro opcional por canal (`Todos` o `Ch 1`–`Ch 16`).
+  - **`AUDIO N · Interfaz` + `Entrada`**: selecciona la interfaz física de audio (`Interfaz predeterminada`, dispositivo específico o `Sin pista de audio`) y el canal (`L+R Est`, `Canal L` o `Canal R`, compartiendo buffers en memoria *zero-copy* cuando varias pistas usan la misma interfaz).
+  - **`↓MID` / `↓WAV`**: exporta el *stem* individual (MIDI o WAV) perteneciente al `instId` de ese instrumento.
 
 ![Barra de herramientas del arreglo y edición de clips](./docs/screenshots/interzone-herramientas-clips.png)
 
@@ -42,6 +60,7 @@ Ubicada encima de la línea de tiempo, permite cargar una demo, reproducir el au
 | --- | --- |
 | **Cargar demo** | Carga una toma de ejemplo (MIDI + audio) para probar el arreglo, la edición y la exportación sin hardware. |
 | **▶ Escuchar audio / ❚❚ Pausar audio** | Reproduce o pausa el audio local de la línea de tiempo. **No** envía notas MIDI ni inicia el clock externo. |
+| **↻ Bucle** | Activa o desactiva la reproducción continua en bucle del audio del arreglo. |
 | **Zoom** | Deslizador para acercar o alejar la escala horizontal de compases (`52` a `164` px por compás). |
 | **Ajustar a negra** | Activa o desactiva el ajuste magnético (*snap*) a la cuadrícula. Desactivado, el teclado mueve/recorta en pasos de `1/16` de negra. |
 | **↶ Deshacer / ↷ Rehacer** | Revierte o rehace ediciones sobre los clips (`Ctrl+Z` / `Ctrl+Y`). |
@@ -72,15 +91,15 @@ Cada pista (MIDI y audio) tiene un clip que guarda únicamente sus datos de edic
 
 ![Arreglo de INTERZONE con la demo cargada, LCDs por pista y Mapa de sesión](./docs/screenshots/interzone-arreglo.png)
 
-El área central contiene la línea de tiempo desplazable horizontalmente con dos pistas independientes:
+El área central contiene la línea de tiempo desplazable horizontalmente con **parejas consecutivas `MIDI N` / `AUDIO N`** por cada instrumento activo:
 
 | Elemento | Uso |
 | --- | --- |
 | **Regla de compases (`PISTAS`)** | Muestra la numeración de compases. Haz clic para posicionar el cabezal de reproducción. |
-| **Cabezal de reproducción** | Línea vertical que indica la posición actual durante la reproducción o grabación. |
-| **Pista 01 / MIDI** (azul) | Muestra las notas MIDI grabadas o de la demo. Su cabecera incluye la entrada seleccionada y un **LCD** con el total de notas visibles, posición y duración del clip. |
-| **Pista 02 / AUDIO** (rojo) | Muestra la forma de onda capturada o de la demo. Su cabecera incluye la entrada seleccionada, un **LCD** con frecuencia de muestreo, mono/estéreo, posición y duración, y un **medidor de nivel** en tiempo real. |
-| **Estado de sesión (pie del arreglo)** | Resume la toma actual (`Sin grabación`, demo o toma grabada) y recuerda que la sesión es 100 % local (sin subir archivos). |
+| **Cabezal de reproducción** | Línea vertical que indica la posición actual gobernada por el transporte unificado. |
+| **Pistas `MIDI 01..10`** | Muestran las notas y marcadores de controladores (CC / Sustain / Pitch Bend) con el **color del instrumento**. Su LCD indica notas visibles, eventos CC, posición y duración del clip. |
+| **Pistas `AUDIO 01..10`** | Ubicadas inmediatamente debajo de su `MIDI N` correspondiente y con **el mismo color de instrumento**. Incluyen medidor de nivel en vivo, forma de onda coloreada, LCD de frecuencia/canales e indicador **CLIP** de saturación (`>= 0.99`). |
+| **Estado de sesión y autoguardado** | Resume la toma multipista actual e indica la hora real del último guardado en **IndexedDB** ([`dist/autosave.mjs`](./dist/autosave.mjs)), incluyendo un **diario incremental en vivo cada 2 s** durante la grabación para recuperar tomas interrumpidas y avisos explícitos si se agota el almacenamiento local. |
 
 ## 5. Conectar dispositivos (Dispositivos y ruteo)
 
@@ -102,8 +121,9 @@ El panel desplegable **Dispositivos y ruteo** está debajo del arreglo y agrupa 
 1. Conecta las salidas de línea de tus sintetizadores a tu interfaz de audio.
 2. Pulsa **Habilitar audio** y acepta el permiso del navegador.
 3. Elige tu interfaz en **Entrada de la interfaz**.
-4. Verifica el nivel en el medidor de la pista **02 / AUDIO** y en la lectura de pico en dBFS (la línea inferior muestra `Sin señal` cuando no hay entrada activa).
-5. La señal capturada **no** se envía de vuelta a los altavoces para evitar acoples.
+4. Ajusta opcionalmente **Compensación de latencia (ms)** (`-250` a `+250` ms) para alinear con exactitud de muestra (*sample-accurate* `delayFrames` en [`dist/capture.js`](./dist/capture.js)) el audio de tus sintetizadores externos respecto al reloj MIDI y la cuenta regresiva.
+5. Verifica el nivel en el medidor de la pista **AUDIO 01** y en la lectura de pico en dBFS (la línea inferior muestra `Sin señal` cuando no hay entrada activa).
+6. La señal capturada **no** se envía de vuelta a los altavoces para evitar acoples. Al restaurar una sesión guardada, se respetan las interfaces configuradas por instrumento (incluido `Sin pista de audio`).
 
 ## 6. Sesión y exportación
 
@@ -114,7 +134,8 @@ Este bloque permite descargar el resultado de la toma o guardar y restaurar la s
 | Botón | Uso |
 | --- | --- |
 | **↓ MIDI** | Exporta la pista MIDI editada en formato `.mid`, conservando el desplazamiento y el mapa de tempo. |
-| **↓ WAV** | Exporta la pista de audio editada en formato `.wav` (incluyendo el silencio inicial si el clip está adelantado). |
+| **↓ WAV** | Exporta la pista de audio editada en formato `.wav` (con silencio inicial si el clip está adelantado y *fade in/out* automático de `5 ms` para evitar clics en los bordes). |
+| **Norm. -1 dB** | Si está marcado, normaliza el pico máximo del audio exportado a `-1 dBFS` sin modificar la toma original. |
 | **↓ Guardar .zone** | Descarga un archivo binario sin pérdida con toda la sesión (metadatos, eventos MIDI, audio PCM y edición de clips). |
 | **↑ Importar .zone** | Abre el selector de archivos para validar y restaurar una sesión `.zone` guardada previamente. |
 
@@ -167,7 +188,7 @@ El botón **↓ Guardar .zone** descarga un archivo binario (versión `1`) sin p
 
 ## 9. Checklist de hardware (SMK‑37 Pro y dos FM‑1)
 
-> Nota: la detección, grabación de notas MIDI y forma de onda fueron observadas con un **FM‑1** físico. El checklist completo con la **SMK‑37 Pro** y los **dos FM‑1** sigue pendiente de verificación.
+> Nota: estado actual de las pruebas en hardware real con la **SMK‑37 Pro** y los **dos FM‑1** (los puntos marcados `[x]` ya fueron verificados; queda pendiente confirmar el último punto `[ ]`).
 
 - [x] **Detección**: conectar SMK‑37 Pro y los dos FM‑1 por USB MIDI, pulsar **Detectar dispositivos** y conceder permiso. Verificar que aparecen las tres entradas/salidas con nombres distinguibles.
 - [x] **Clock externo**: marcar las salidas de los tres equipos y pulsar **Iniciar clock** a 120 BPM. Confirmar que siguen el reloj externo.

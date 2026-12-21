@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {wav,midi} from './dist/codec.mjs';
+import {wav,midi,normalizePeak} from './dist/codec.mjs';
 test('WASM: 24 pulsos por negra',async()=>{
  const m=await WebAssembly.instantiate(readFileSync(new URL('./dist/clock.wasm',import.meta.url)));
  assert.ok(Math.abs(m.instance.exports.clock_ms(120)*24-500)<1e-8);
@@ -12,6 +12,24 @@ test('WAV estéreo intercalado y clipping',()=>{
  assert.equal(b.byteLength,52);
  assert.equal(v.getUint16(22,true),2);assert.equal(v.getUint32(24,true),48000);
  assert.deepEqual([44,46,48,50].map(i=>v.getInt16(i,true)),[32767,0,-32768,16383]);
+});
+test('WAV: fade in/out anti-clic en bordes',()=>{
+ const left=Float32Array.from({length:10},()=>1),right=Float32Array.from({length:10},()=>-1);
+ const b=wav([{left,right}],1000,2,3),v=new DataView(b);
+ // fadeFrames = 3: inicio en 0, rampa creciente, centro intacto, fin en 0
+ assert.equal(v.getInt16(44,true),0);
+ assert.ok(v.getInt16(48,true)>0&&v.getInt16(48,true)<32767);
+ assert.equal(v.getInt16(44+4*4,true),32767);
+ assert.equal(v.getInt16(44+9*4,true),0);
+});
+test('WAV: normalización de pico a -1 dBFS',()=>{
+ const low=[{left:Float32Array.of(0.25,-0.125),right:Float32Array.of(0,0.1)}];
+ const norm=normalizePeak(low,-1);
+ const expected=Math.pow(10,-1/20);
+ assert.ok(Math.abs(norm[0].left[0]-expected)<1e-6);
+ assert.ok(Math.abs(norm[0].left[1]+expected/2)<1e-6);
+ const silence=[{left:Float32Array.of(0,0)}];
+ assert.equal(normalizePeak(silence,-1),silence);
 });
 test('MIDI: 480 ticks por negra, cierre de nota y duración',()=>{
  const b=midi([{ms:0,bytes:[0x92,60,90]}],[{ms:0,bpm:120}],500);
@@ -178,4 +196,336 @@ test('Sesión .zone: exportar e importar conserva toma, audio, MIDI, clips y BPM
  assert.equal(s.take.chunks[0].left[100],t.chunks[0].left[100]);
  assert.equal(s.take.chunks[0].right[100],t.chunks[0].right[100]);
  assert.throws(()=>parseSession(new Uint8Array([1,2,3,4,5,6,7,8])),/válida/);
+});
+import {MAX_INSTRUMENTS,INSTRUMENT_COLORS,addInstrument,removeInstrument,colorForPort} from './dist/instruments.mjs';
+test('Instrumentos MIDI: máximo 10, colores únicos, alta/baja y búsqueda por puerto',()=>{
+ let list=[];
+ for(let i=0;i<15;i++)list=addInstrument(list,{portId:`p-${i}`});
+ assert.equal(list.length,MAX_INSTRUMENTS);
+ assert.equal(new Set(list.map(i=>i.color)).size,MAX_INSTRUMENTS);
+ assert.equal(colorForPort(list,'p-0'),INSTRUMENT_COLORS[0]);
+ assert.equal(colorForPort(list,'no-existe'),null);
+ const shorter=removeInstrument(list,list[0].id);
+ assert.equal(shorter.length,MAX_INSTRUMENTS-1);
+});
+import {
+ NO_AUDIO,ANY_MIDI_PORT,normalizeMidiMessage,describeMidiMessage,
+ makeTracks,routeMidiEvent,routeAudioChunk,trackLabels,panicMessages
+} from './dist/instruments.mjs';
+import {createTransport} from './dist/transport.mjs';
+import {exportTrackStem,clipIdFor} from './dist/clips.mjs';
+
+test('Multipista real: captura simultánea de múltiples puertos MIDI y canales L/R de audio',()=>{
+ let insts=[];
+ insts=addInstrument(insts,{name:'FM-1 Bajo',portId:'port-a',midiChannel:1,audioDeviceId:'usb-iface',audioChannel:'left'});
+ insts=addInstrument(insts,{name:'FM-1 Lead',portId:'port-b',midiChannel:2,audioDeviceId:'usb-iface',audioChannel:'right'});
+ assert.deepEqual(trackLabels(0),{num:'01',midi:'MIDI 01',audio:'AUDIO 01'});
+ assert.deepEqual(trackLabels(1),{num:'02',midi:'MIDI 02',audio:'AUDIO 02'});
+
+ const tracks=makeTracks(insts,()=>48000);
+ // Puerto A (ch 1) va solo a pista 0; Puerto B (ch 2) va solo a pista 1
+ assert.equal(routeMidiEvent(tracks,'port-a',10,[0x90,36,100]),1);
+ assert.equal(routeMidiEvent(tracks,'port-b',25,[0x91,60,110]),1);
+ // Canal distinto al filtrado en port-a se ignora en esa pista
+ assert.equal(routeMidiEvent(tracks,'port-a',30,[0x92,48,80]),0);
+ assert.equal(tracks[0].events.length,1);
+ assert.equal(tracks[1].events.length,1);
+ assert.equal(tracks[0].events[0].bytes[1],36);
+ assert.equal(tracks[1].events[0].bytes[1],60);
+
+ // Bloque estéreo de la interfaz se separa en Canal L para pista 0 y Canal R para pista 1
+ const chunk={left:Float32Array.of(0.5,0.25),right:Float32Array.of(-0.75,-0.5),channels:2};
+ assert.equal(routeAudioChunk(tracks,'usb-iface',chunk),2);
+ assert.deepEqual([...tracks[0].chunks[0].left],[0.5,0.25]);
+ assert.deepEqual([...tracks[1].chunks[0].left],[-0.75,-0.5]);
+
+ // Toma multipista: clips independientes con identidad permanente instId, mezcla Mute/Solo y stems individuales
+ const multiTake={done:true,duration:1000,rate:1000,channels:1,tempos:[{ms:0,bpm:120}],tracks,events:tracks[0].events,chunks:tracks[0].chunks};
+ const clips=makeClips(multiTake);
+ assert.deepEqual(clips.map(c=>c.id),[clipIdFor('midi',insts[0].id),clipIdFor('audio',insts[0].id),clipIdFor('midi',insts[1].id),clipIdFor('audio',insts[1].id)]);
+
+ const mixAll=arrangedExport(multiTake,clips,insts);
+ near(mixAll.audio.chunks[0].left[0],0.5+(-0.75));
+ assert.equal(mixAll.midi.events.length,4); // 2 Note On + 2 Note Off al cierre
+
+ // Solo en pista 2 aísla únicamente FM-1 Lead
+ const solo2=insts.map((x,i)=>i===1?{...x,solo:true}:x);
+ const mixSolo=arrangedExport(multiTake,clips,solo2);
+ near(mixSolo.audio.chunks[0].left[0],-0.75);
+ assert.equal(mixSolo.midi.events[0].bytes[1],60);
+
+ const stem2=exportTrackStem(multiTake,clips,1);
+ assert.equal(stem2.midi.events[0].bytes[1],60);
+ near(stem2.audio.chunks[0].left[0],-0.75);
+});
+
+test('Transporte unificado: cambiar de 120 a 60 BPM actualiza el intervalo del metrónomo de 500 ms a 1000 ms',()=>{
+ const beats=[];
+ const countIn=[];
+ const tr=createTransport({
+  lookaheadMs:50,
+  maxDriftMs:5000,
+  onBeat:(beat,accent,whenMs)=>beats.push({beat,accent,whenMs}),
+  onCountIn:(num,total,accent,whenMs)=>countIn.push({num,total,accent,whenMs})
+ });
+ tr.start({now:0,initialBpm:120,sendMidiClock:false,countIn:4,leadMs:0});
+ for(let t=0;t<=2100;t+=25)tr.advance(t);
+ assert.equal(countIn.length,4);
+ assert.deepEqual(countIn.map(c=>c.num),[1,2,3,4]);
+ // A 120 BPM desde zeroMs=2000: beat 0 en 2000 ms, beat 1 en 2500 ms (Δ = 500 ms)
+ for(let t=2125;t<=2600;t+=25)tr.advance(t);
+ assert.ok(beats.length>=2);
+ near(beats[1].whenMs-beats[0].whenMs,500,1e-4);
+
+ // Cambio en vivo a 60 BPM justo después del beat 1
+ const beforeCount=beats.length;
+ const lastBeatBefore=beats[beforeCount-1];
+ tr.setBpm(60,lastBeatBefore.whenMs);
+ for(let t=2625;t<=4700;t+=25)tr.advance(t);
+ const nextIdx=beats.length-1;
+ // El intervalo entre pulsos pasa a ser de 1000 ms
+ near(beats[nextIdx].whenMs-beats[nextIdx-1].whenMs,1000,1e-4);
+ assert.equal(tr.tempos.length,2);
+ assert.equal(tr.tempos[1].bpm,60);
+});
+
+test('Captura MIDI expresiva: conserva Sustain CC64, Pitch Bend, Aftertouch, Program Change y Pánico',()=>{
+ assert.equal(normalizeMidiMessage([0xf8]),null); // ignora clock entrante
+ assert.deepEqual(normalizeMidiMessage([0xc0,12]),[0xc0,12]);
+ assert.match(describeMidiMessage([0xb0,64,127]),/Sustain/);
+ assert.match(describeMidiMessage([0xe0,0,64]),/Pitch Bend/);
+
+ const tracks=makeTracks([addInstrument([],{portId:'p1'})[0]],()=>48000);
+ routeMidiEvent(tracks,'p1',0,[0xb0,64,127]);     // Sustain ON antes del recorte
+ routeMidiEvent(tracks,'p1',100,[0x90,60,100]);   // Note ON
+ routeMidiEvent(tracks,'p1',300,[0xe0,0x00,0x50]);// Pitch Bend
+ routeMidiEvent(tracks,'p1',400,[0xd0,75]);       // Channel Aftertouch
+ routeMidiEvent(tracks,'p1',450,[0xc0,5]);        // Program Change
+ routeMidiEvent(tracks,'p1',900,[0x80,60,0]);     // Note OFF
+
+ const take={duration:1000,events:tracks[0].events,tempos:[{ms:0,bpm:120}]};
+ const clip={id:'midi',kind:'midi',start:0,srcStart:200,srcEnd:600};
+ const out=midiEvents(take,clip,tempoMap(take.tempos));
+ // Incluye: Sustain ON sintético al inicio (200->0), Note ON sintético, Pitch Bend, Aftertouch, Program Change, Note OFF y Sustain OFF (CC64=0) al cierre!
+ assert.ok(out.some(e=>e.bytes[0]===0xb0&&e.bytes[1]===64&&e.bytes[2]===127&&e.ms===0));
+ assert.ok(out.some(e=>e.bytes[0]===0xe0&&e.bytes[2]===0x50));
+ assert.ok(out.some(e=>e.bytes[0]===0xd0&&e.bytes[1]===75));
+ assert.ok(out.some(e=>e.bytes[0]===0xc0&&e.bytes[1]===5));
+ assert.ok(out.some(e=>e.bytes[0]===0xb0&&e.bytes[1]===64&&e.bytes[2]===0&&e.ms===400));
+
+ const panic=panicMessages();
+ assert.equal(panic.length,32); // 16 canales × (CC120 + CC123)
+});
+
+test('Sesión .zone: validación estricta rechaza clips nulos y conserva sesiones multipista',()=>{
+ // Rechaza clips con null o campos inválidos
+ assert.throws(()=>serializeSession({clips:[null]}),/Clip inválido/);
+ const validBuf=serializeSession({name:'Base',bpm:120,take:null,clips:[]});
+ const u8=new Uint8Array(validBuf.slice(0));
+ const view=new DataView(u8.buffer);
+ const badJson=new TextEncoder().encode(JSON.stringify({version:1,name:'Corrupta',bpm:120,take:null,clips:[null]}));
+ const badBuf=new Uint8Array(8+badJson.length);
+ badBuf.set([0x5a,0x4f,0x4e,0x45],0);
+ new DataView(badBuf.buffer).setUint32(4,badJson.length,true);
+ badBuf.set(badJson,8);
+ assert.throws(()=>parseSession(badBuf),/Clip inválido/);
+ void view;
+
+ // Round-trip multipista completo (2 instrumentos con MIDI + PCM propios)
+ let insts=addInstrument([],{id:'i1',name:'SMK-37',portId:'p1'});
+ insts=addInstrument(insts,{id:'i2',name:'FM-1 #2',portId:'p2'});
+ const tracks=makeTracks(insts,()=>24000);
+ routeMidiEvent(tracks,'p1',50,[0x90,60,95]);
+ routeMidiEvent(tracks,'p2',120,[0x91,48,110]);
+ routeAudioChunk(tracks,'',{left:Float32Array.of(0.25,-0.25),right:Float32Array.of(0.25,-0.25),channels:1});
+ tracks[1].chunks=[{left:Float32Array.of(0.75,-0.5),right:Float32Array.of(0.75,-0.5)}];
+ const mt={done:true,duration:500,rate:24000,channels:1,tempos:[{ms:0,bpm:118}],tracks,events:tracks[0].events,chunks:tracks[0].chunks};
+ const clips=makeClips(mt);
+ const savedBuf=serializeSession({name:'Multipista Real',bpm:118,instruments:insts,take:mt,clips});
+ const parsed=parseSession(savedBuf);
+ assert.equal(parsed.instruments.length,2);
+ assert.equal(parsed.take.tracks.length,2);
+ assert.equal(parsed.take.tracks[1].name,'FM-1 #2');
+ assert.equal(parsed.take.tracks[1].events[0].bytes[1],48);
+ near(parsed.take.tracks[1].chunks[0].left[0],0.75);
+ assert.equal(parsed.clips.length,4);
+});
+import {createProject} from './dist/project.mjs';
+import {
+ createMemoryAutosaveBackend,saveAutosave,createLiveJournal,recoverInterruptedTake
+} from './dist/autosave.mjs';
+
+test('Regresión 1 y 2: eliminar el primer instrumento o reordenar nunca mezcla ni intercambia grabaciones',()=>{
+ const proj=createProject({initialBpm:120});
+ proj.instruments[0].name='Sintetizador A';
+ proj.instruments[0].portId='port-a';
+ proj.addSlot({name:'Sintetizador B',portId:'port-b'});
+ const [instA,instB]=proj.instruments;
+
+ const tracks=makeTracks(proj.instruments,()=>24000);
+ routeMidiEvent(tracks,'port-a',50,[0x90,60,100]); // A graba nota 60
+ routeMidiEvent(tracks,'port-b',80,[0x90,61,110]); // B graba nota 61
+ tracks[0].chunks=[{left:Float32Array.of(0.2,0.2),right:Float32Array.of(0.2,0.2),channels:1}];
+ tracks[1].chunks=[{left:Float32Array.of(0.8,0.8),right:Float32Array.of(0.8,0.8),channels:1}];
+ proj.setTake({done:true,duration:500,rate:24000,channels:1,tempos:[{ms:0,bpm:120}],tracks,events:tracks[0].events,chunks:tracks[0].chunks});
+
+ // Reordenar B arriba de A mantiene intacta la identidad de cada grabación
+ assert.ok(proj.reorderSlot(instB.id,-1));
+ assert.equal(proj.instruments[0].id,instB.id);
+ assert.equal(proj.exportStem(instB.id).midi.events[0].bytes[1],61);
+ assert.equal(proj.exportStem(instA.id).midi.events[0].bytes[1],60);
+ // Reordenar de vuelta [A, B] y eliminar A
+ assert.ok(proj.reorderSlot(instA.id,-1));
+ assert.ok(proj.removeSlot(instA.id));
+ assert.equal(proj.instruments.length,1);
+ assert.equal(proj.instruments[0].id,instB.id);
+
+ // Tanto exportar por ID como por posición 0 sobre la lista restante devuelve 61 (jamás 60)
+ assert.equal(proj.exportStem(instB.id).midi.events[0].bytes[1],61);
+ assert.equal(proj.exportStem(0).midi.events[0].bytes[1],61);
+ near(proj.exportStem(instB.id).audio.chunks[0].left[0],0.8);
+
+ // La mezcla maestra contiene únicamente B (nota 61, sin rastro de nota 60)
+ const master=proj.exportMaster();
+ const noteOns=master.midi.events.filter(e=>(e.bytes[0]&0xf0)===0x90&&e.bytes[2]>0);
+ assert.deepEqual(noteOns.map(e=>e.bytes[1]),[61]);
+ near(master.audio.chunks[0].left[0],0.8);
+});
+
+test('Regresión 3: restaurar una sesión respeta NO_AUDIO y deviceId específicos sin sobrescribir con predeterminado',()=>{
+ const proj=createProject({initialBpm:120});
+ proj.instruments[0].audioDeviceId=NO_AUDIO; // Instrumento 01 explícitamente SIN audio
+ proj.instruments[0].portId='smk-37';
+ proj.addSlot({name:'FM-1 Línea',portId:'fm1-b',audioDeviceId:'usb-focusrite-2i2',audioChannel:'right'});
+
+ const buf=serializeSession({name:'Ruteo Fijo',bpm:125,latencyMs:14,instruments:proj.instruments,take:null,clips:[]});
+ const restoredProj=createProject();
+ restoredProj.applySession(parseSession(buf));
+
+ assert.equal(restoredProj.latencyMs,14);
+ assert.equal(restoredProj.instruments[0].audioDeviceId,NO_AUDIO);
+ assert.equal(restoredProj.instruments[1].audioDeviceId,'usb-focusrite-2i2');
+
+ // Al iniciar audio de la sesión restaurada, NO se pide '' para el instrumento 1 (solo usb-focusrite-2i2)
+ const reqs=restoredProj.audioRequestsForStartup();
+ assert.deepEqual(reqs.map(r=>r.deviceId),['usb-focusrite-2i2']);
+});
+
+test('Regresión 4 y 5: diario incremental recupera grabación interrumpida y reporta almacenamiento lleno',async()=>{
+ const backend=createMemoryAutosaveBackend();
+ let insts=addInstrument([],{id:'inst-1',name:'SMK-37',portId:'p1'});
+ insts=addInstrument(insts,{id:'inst-2',name:'FM-1',portId:'p2'});
+ const tracks=makeTracks(insts,()=>48000);
+ const liveTake={zero:100,tempos:[{ms:0,bpm:122}],tracks,rate:48000,channels:1,done:false};
+
+ const journal=await createLiveJournal({bpm:122,latencyMs:8,instruments:insts,tempos:liveTake.tempos},{backend});
+ routeMidiEvent(tracks,'p1',120,[0x90,64,100]);
+ routeAudioChunk(tracks,'',{left:Float32Array.of(0.4,-0.4),right:Float32Array.of(0.4,-0.4),channels:1});
+ const f1=await journal.flush(liveTake,1500);
+ assert.equal(f1.ok,true);
+
+ routeMidiEvent(tracks,'p2',1800,[0x90,72,115]);
+ const f2=await journal.flush(liveTake,2500);
+ assert.equal(f2.ok,true);
+
+ // Simulamos cierre inesperado del navegador sin llamar a finish()
+ const recovered=await recoverInterruptedTake({backend});
+ assert.ok(recovered);
+ assert.equal(recovered.recoveredLive,true);
+ assert.equal(recovered.bpm,122);
+ assert.equal(recovered.latencyMs,8);
+ assert.equal(recovered.take.tracks[0].events[0].bytes[1],64);
+ assert.equal(recovered.take.tracks[1].events[0].bytes[1],72);
+ near(recovered.take.tracks[0].chunks[0].left[0],0.4);
+
+ // Simulación de almacenamiento agotado (QuotaExceededError): nunca falla en silencio
+ const tinyBackend=createMemoryAutosaveBackend({quotaBytes:40});
+ const errors=[];
+ const res=await saveAutosave(new ArrayBuffer(256),{backend:tinyBackend,onError:msg=>errors.push(msg)});
+ assert.equal(res.ok,false);
+ assert.equal(errors.length,1);
+ assert.match(errors[0],/QuotaExceeded|agotado/i);
+});
+
+test('Regresión 6: cuenta regresiva no activa inicio musical 70 ms antes y Worklet salta delayFrames exactos',()=>{
+ let doneAtNow=null,scheduledZero=null;
+ let currentNow=0;
+ const tr=createTransport({
+  lookaheadMs:70,
+  maxDriftMs:5000,
+  onScheduleZero:z=>{scheduledZero=z;},
+  onCountInDone:()=>{doneAtNow=currentNow;}
+ });
+ tr.start({now:0,initialBpm:120,sendMidiClock:false,countIn:4,leadMs:0});
+ // 4 negras a 120 BPM = 2000 ms exactos. En t = 1930 ms entra en ventana lookahead (1930 + 70 = 2000),
+ // pero inCountIn debe seguir siendo true y onCountInDone NO debe dispararse todavía.
+ for(const t of [0,500,1000,1500,1930]){currentNow=t;tr.advance(t);}
+ assert.equal(scheduledZero,2000);
+ assert.equal(tr.inCountInAt(1930),true);
+ assert.equal(doneAtNow,null);
+
+ // Eventos MIDI con ms < 0 (durante los 70 ms previos al pulso 1) se rechazan
+ const tracks=makeTracks(addInstrument([],{portId:'p1'}),()=>48000);
+ assert.equal(routeMidiEvent(tracks,'p1',1930-2000,[0x90,60,100]),0);
+ assert.equal(tracks[0].events.length,0);
+
+ // Exactamente en 2000 ms termina la cuenta regresiva (0 ms de error prematuro)
+ currentNow=2000;tr.advance(2000);
+ assert.equal(tr.inCountInAt(2000),false);
+ assert.equal(doneAtNow,2000);
+
+ // Verificación de precisión por muestra (delayFrames) en AudioWorklet capture.js
+ let Impl;const msgs=[];
+ vm.runInNewContext(readFileSync(new URL('./dist/capture.js',import.meta.url),'utf8'),{
+  AudioWorkletProcessor:class{constructor(){this.port={postMessage:x=>msgs.push(x)};}},
+  registerProcessor:(_n,k)=>{Impl=k;}
+ });
+ const cap=new Impl();
+ cap.port.onmessage({data:{cmd:'start',id:99,delayFrames:3}});
+ cap.process([[Float32Array.of(0.9,0.8,0.7,0.25,0.5)]]);
+ cap.port.onmessage({data:{cmd:'stop',id:99}});
+ // Las 3 muestras previas al instante cero (0.9, 0.8, 0.7) fueron descartadas con exactitud de sample
+ assert.deepEqual([...msgs[0].left],[0.25,0.5]);
+});
+
+test('Regresión 7: grabar, mezclar y exportar 10 pistas simultáneas con buffers compartidos zero-copy',()=>{
+ const proj=createProject({initialBpm:128});
+ proj.instruments[0].portId='port-0';
+ for(let i=1;i<10;i++)proj.addSlot({name:`Synth ${i+1}`,portId:`port-${i}`,audioDeviceId:'',audioChannel:i%2===0?'left':'right'});
+ assert.equal(proj.instruments.length,10);
+
+ const tracks=makeTracks(proj.instruments,()=>48000);
+ const sharedLeft=Float32Array.of(0.1,-0.1),sharedRight=Float32Array.of(0.05,-0.05);
+ assert.equal(routeAudioChunk(tracks,'',{left:sharedLeft,right:sharedRight,channels:2}),10);
+ // Verifica zero-copy: las pistas comparten referencia al mismo Float32Array sin clonar 10 veces en RAM
+ assert.equal(tracks[0].chunks[0].left,sharedLeft);
+ assert.equal(tracks[2].chunks[0].left,sharedLeft);
+ assert.equal(tracks[1].chunks[0].left,sharedRight);
+
+ for(let i=0;i<10;i++)assert.equal(routeMidiEvent(tracks,`port-${i}`,i*20,[0x90,40+i,100]),1);
+ proj.setTake({done:true,duration:1000,rate:48000,channels:2,tempos:[{ms:0,bpm:128}],tracks,events:tracks[0].events,chunks:tracks[0].chunks});
+
+ assert.equal(proj.hist.present.length,20); // 10 clips MIDI + 10 clips Audio
+ for(let i=0;i<10;i++){
+  const stem=proj.exportStem(proj.instruments[i].id);
+  assert.equal(stem.midi.events[0].bytes[1],40+i);
+  assert.ok(stem.audio.chunks.length>0);
+ }
+ const master=proj.exportMaster();
+ const onNotes=master.midi.events.filter(e=>(e.bytes[0]&0xf0)===0x90&&e.bytes[2]>0);
+ assert.equal(onNotes.length,10);
+});
+import {parseMidiPacket} from './dist/instruments.mjs';
+test('MIDI hardware (X0X / 303): decodifica paquetes USB con múltiples notas, Running Status y Clock 0xF8 intercalado',()=>{
+ // Paquete combinado: Clock 0xF8 + Note Off 36 + Running Status Note On (vel 0) + Note On 48 con 0xF8 intercalado
+ const pkt=new Uint8Array([0xf8,0x80,36,0,0x90,36,100,0xf8,48,112]);
+ const msgs=parseMidiPacket(pkt);
+ assert.deepEqual(msgs,[
+  [0x80,36,0],
+  [0x90,36,100],
+  [0x90,48,112]
+ ]);
+ // Running status continuado en el siguiente paquete USB
+ const next=parseMidiPacket(new Uint8Array([60,95]),0x90);
+ assert.deepEqual(next,[[0x90,60,95]]);
 });
