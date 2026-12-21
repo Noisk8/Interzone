@@ -15,34 +15,43 @@ Abre <http://localhost:8000> en **Chrome o Chromium de escritorio** (Web MIDI y 
 - **Pruebas automatizadas**: `node --test test.mjs`
 - **Regenerar el motor WASM del clock**: `node build-wasm.mjs`
 
-## 2. Conectar dispositivos MIDI y audio
+## 2. Cabecera y barra de transporte
 
-Abre el panel **Dispositivos y ruteo** debajo del arreglo:
+![Cabecera y barra de transporte de INTERZONE](./docs/screenshots/interzone-cabecera-transporte.png)
 
-### MIDI (entrada de notas y reloj externo)
+La franja superior reúne la identidad de la estación, el estado del motor de reloj en WebAssembly y los controles principales de sincronía y grabación.
 
-1. Conecta tus sintetizadores o controladores por USB MIDI (o mediante una interfaz MIDI).
-2. Pulsa **Detectar dispositivos** y concede el permiso de Web MIDI en Chrome/Chromium.
-3. En **Entrada de notas**, selecciona el puerto desde el que quieres grabar notas MIDI.
-4. En **Salidas de reloj**, marca una o varias salidas para enviar el clock externo (24 PPQN) con **Start** (`0xFA`) y **Stop** (`0xFC`).
-5. Mantén la pestaña visible mientras envías clock: si se oculta o se desconecta una salida, el reloj se detiene automáticamente.
+| Elemento | Uso |
+| --- | --- |
+| **IZ / INTERZONE** | Marca de la estación local de MIDI y audio. |
+| **Estado del motor WASM** | Muestra si el motor `clock.wasm` está cargando, listo o activo (p. ej. `Detenido · Motor WASM listo`). |
+| **COMPÁS / PULSO · 4/4** | Contador de posición (`01.01`) que avanza durante la reproducción, el clock o la grabación. |
+| **TEMPO BPM** | Define el tempo del clock externo y del mapa de tempo de la sesión (rango `30` a `300`, paso `0.1`). |
+| **▶ Iniciar clock** | Envía MIDI Clock (`24 PPQN`) y mensaje **Start** (`0xFA`) por todas las salidas de reloj marcadas. |
+| **■ Detener clock** | Detiene el reloj y envía **Stop** (`0xFC`). |
+| **● Grabar toma** | Inicia una toma sincronizada de notas MIDI y audio de línea (máximo **5 minutos** por toma). |
+| **■ Detener toma** | Finaliza la grabación actual y deja la toma lista para editar y exportar. |
 
-### Audio (entrada de línea)
+## 3. Barra de herramientas del arreglo y edición de clips
 
-1. Conecta las salidas de línea de tus sintetizadores a tu interfaz de audio.
-2. Pulsa **Habilitar audio** y acepta el permiso del navegador.
-3. Elige tu interfaz en **Entrada de la interfaz**.
-4. Verifica el nivel en el medidor de la pista **02 / AUDIO** y en la lectura en dBFS (la señal capturada no se envía de vuelta a los altavoces para evitar acoples).
+![Barra de herramientas del arreglo y edición de clips](./docs/screenshots/interzone-herramientas-clips.png)
 
-## 3. Arreglo, LCDs por pista y Mapa de sesión
+Ubicada encima de la línea de tiempo, permite cargar una demo, reproducir el audio local, ajustar el zoom y editar de forma no destructiva el clip seleccionado.
 
-![Arreglo de INTERZONE con la demo cargada, LCDs por pista y Mapa de sesión](./docs/screenshots/interzone-arreglo.png)
+| Elemento | Uso |
+| --- | --- |
+| **Cargar demo** | Carga una toma de ejemplo (MIDI + audio) para probar el arreglo, la edición y la exportación sin hardware. |
+| **▶ Escuchar audio / ❚❚ Pausar audio** | Reproduce o pausa el audio local de la línea de tiempo. **No** envía notas MIDI ni inicia el clock externo. |
+| **Zoom** | Deslizador para acercar o alejar la escala horizontal de compases (`52` a `164` px por compás). |
+| **Ajustar a negra** | Activa o desactiva el ajuste magnético (*snap*) a la cuadrícula. Desactivado, el teclado mueve/recorta en pasos de `1/16` de negra. |
+| **↶ Deshacer / ↷ Rehacer** | Revierte o rehace ediciones sobre los clips (`Ctrl+Z` / `Ctrl+Y`). |
+| **Restablecer recorte** | Devuelve el clip seleccionado a sus límites originales sin afectar la toma fuente. |
+| **◀ Mover / Mover ▶** | Desplaza el clip seleccionado hacia atrás o adelante en el arreglo. |
+| **⟦− Inicio / Inicio +⟧** | Amplía o acorta el borde inicial del clip (recorte no destructivo). |
+| **⟦− Fin / Fin +⟧** | Acorta o amplía el borde final del clip. |
+| **Barra de estado del clip** | Muestra el clip seleccionado, sus tiempos y un recordatorio rápido de los atajos de teclado. |
 
-- **Pista 01 / MIDI** (azul): muestra los eventos MIDI grabados o de la demo. Su LCD indica notas visibles, posición y duración del clip.
-- **Pista 02 / AUDIO** (rojo): muestra la forma de onda capturada o de la demo. Su LCD indica frecuencia de muestreo, mono/estéreo, posición y duración del clip.
-- **Mapa de sesión**: tabla inferior que resume en tiempo real el estado de transporte (`0x0000`), MIDI (`0x1000`), audio (`0x2000`), clips (`0x3000`) y toma (`0x4000`).
-
-## 4. Edición no destructiva de clips y atajos
+### Atajos de teclado
 
 Cada pista (MIDI y audio) tiene un clip que guarda únicamente sus datos de edición: posición en el arreglo (en negras sobre el mapa de tempo) y tramo de la toma fuente que reproduce. Los buffers PCM y los eventos MIDI originales nunca se modifican.
 
@@ -56,13 +65,76 @@ Cada pista (MIDI y audio) tiene un clip que guarda únicamente sus datos de edic
 | Deshacer / rehacer | botones | `Ctrl+Z` / `Ctrl+Y` (o `Ctrl+Mayús+Z`) |
 | Cancelar arrastre | — | `Esc` |
 
-También hay botones equivalentes en la barra de herramientas (**Mover**, **Inicio**, **Fin**, **Restablecer recorte**). Con **Ajustar a negra** activo, los movimientos y bordes se alinean a la cuadrícula; al desactivarlo, el teclado avanza en pasos de `1/16` de negra.
-
 - La reproducción y exportación **WAV** incluyen el silencio inicial cuando un clip se adelanta.
 - La exportación **MIDI** conserva el desplazamiento y el mapa de tempo de la sesión. Al recortar MIDI, las notas que cruzan un borde se abren con un *Note On* en el inicio o se cierran con un *Note Off* en el final.
-- La reproducción de la línea de tiempo solo reproduce audio local en el navegador: **no** envía notas MIDI ni inicia el clock externo.
 
-## 5. Formato de sesión `.zone`
+## 4. Arreglo, pistas y LCDs
+
+![Arreglo de INTERZONE con la demo cargada, LCDs por pista y Mapa de sesión](./docs/screenshots/interzone-arreglo.png)
+
+El área central contiene la línea de tiempo desplazable horizontalmente con dos pistas independientes:
+
+| Elemento | Uso |
+| --- | --- |
+| **Regla de compases (`PISTAS`)** | Muestra la numeración de compases. Haz clic para posicionar el cabezal de reproducción. |
+| **Cabezal de reproducción** | Línea vertical que indica la posición actual durante la reproducción o grabación. |
+| **Pista 01 / MIDI** (azul) | Muestra las notas MIDI grabadas o de la demo. Su cabecera incluye la entrada seleccionada y un **LCD** con el total de notas visibles, posición y duración del clip. |
+| **Pista 02 / AUDIO** (rojo) | Muestra la forma de onda capturada o de la demo. Su cabecera incluye la entrada seleccionada, un **LCD** con frecuencia de muestreo, mono/estéreo, posición y duración, y un **medidor de nivel** en tiempo real. |
+| **Estado de sesión (pie del arreglo)** | Resume la toma actual (`Sin grabación`, demo o toma grabada) y recuerda que la sesión es 100 % local (sin subir archivos). |
+
+## 5. Conectar dispositivos (Dispositivos y ruteo)
+
+![Panel Dispositivos y ruteo con las secciones MIDI y Audio desplegadas](./docs/screenshots/interzone-dispositivos.png)
+
+El panel desplegable **Dispositivos y ruteo** está debajo del arreglo y agrupa la configuración de hardware MIDI y audio en dos columnas.
+
+### Sección MIDI (izquierda)
+
+1. Conecta tus sintetizadores o controladores por USB MIDI (o mediante una interfaz MIDI).
+2. Pulsa **Detectar dispositivos** y concede el permiso de Web MIDI en Chrome/Chromium.
+3. En **Entrada de notas**, selecciona el puerto desde el que quieres grabar notas MIDI.
+4. En **Salidas de reloj**, marca una o varias salidas para enviar el clock externo (24 PPQN) con **Start** (`0xFA`) y **Stop** (`0xFC`).
+5. El indicador inferior muestra la última actividad MIDI recibida o `Sin actividad MIDI`.
+6. Mantén la pestaña visible mientras envías clock: si se oculta o se desconecta una salida, el reloj se detiene automáticamente.
+
+### Sección Audio (derecha)
+
+1. Conecta las salidas de línea de tus sintetizadores a tu interfaz de audio.
+2. Pulsa **Habilitar audio** y acepta el permiso del navegador.
+3. Elige tu interfaz en **Entrada de la interfaz**.
+4. Verifica el nivel en el medidor de la pista **02 / AUDIO** y en la lectura de pico en dBFS (la línea inferior muestra `Sin señal` cuando no hay entrada activa).
+5. La señal capturada **no** se envía de vuelta a los altavoces para evitar acoples.
+
+## 6. Sesión y exportación
+
+![Panel Sesión y exportación con botones de descarga e importación](./docs/screenshots/interzone-exportacion.png)
+
+Este bloque permite descargar el resultado de la toma o guardar y restaurar la sesión completa de trabajo:
+
+| Botón | Uso |
+| --- | --- |
+| **↓ MIDI** | Exporta la pista MIDI editada en formato `.mid`, conservando el desplazamiento y el mapa de tempo. |
+| **↓ WAV** | Exporta la pista de audio editada en formato `.wav` (incluyendo el silencio inicial si el clip está adelantado). |
+| **↓ Guardar .zone** | Descarga un archivo binario sin pérdida con toda la sesión (metadatos, eventos MIDI, audio PCM y edición de clips). |
+| **↑ Importar .zone** | Abre el selector de archivos para validar y restaurar una sesión `.zone` guardada previamente. |
+
+## 7. Mapa de sesión
+
+![Bloque Mapa de sesión con diagrama de 16 bits y tabla de direcciones](./docs/screenshots/interzone-mapa-sesion.png)
+
+El **Mapa de sesión** ofrece una vista técnica compacta del estado en tiempo real, inspirada en un mapa de registros de 16 bits (`CLK 15:12`, `PISTA 11:8`, `CLIP 7:0`).
+
+| Dirección | Capítulo | Contiene |
+| --- | --- | --- |
+| `0x0000` | `00 Transporte` | Estado del motor WASM, posición y tempo. |
+| `0x1000` | `01 MIDI` | Puerto de entrada, salidas de reloj y conteo de eventos. |
+| `0x2000` | `02 Audio` | Estado de la interfaz de audio, frecuencia de muestreo y nivel. |
+| `0x3000` | `03 Clips` | Cantidad y estado de edición de los clips del arreglo. |
+| `0x4000` | `04 Toma` | Duración y origen de la toma cargada (demo o real). |
+
+En el pie de página de la aplicación se recuerdan tres reglas clave: el máximo de **5 min por toma**, mantener la pestaña visible mientras se envía clock y **descargar la toma** antes de cerrar el navegador.
+
+## 8. Formato de sesión `.zone`
 
 El botón **↓ Guardar .zone** descarga un archivo binario (versión `1`) sin pérdida definido en [`dist/session.mjs`](./dist/session.mjs), y **↑ Importar .zone** lo valida y restaura:
 
@@ -93,7 +165,7 @@ El botón **↓ Guardar .zone** descarga un archivo binario (versión `1`) sin p
 | `take.frames` | `number` | Cantidad de muestras por canal en el bloque PCM (`0` si no hay audio). |
 | `clips` | `object[]` | Clips del arreglo: `{ id, kind: "midi" \| "audio", start, srcStart, srcEnd }`, donde `start` está en negras (*beats*) y `srcStart`/`srcEnd` en ms de la toma fuente. |
 
-## 6. Checklist de hardware (SMK‑37 Pro y dos FM‑1)
+## 9. Checklist de hardware (SMK‑37 Pro y dos FM‑1)
 
 > Nota: la detección, grabación de notas MIDI y forma de onda fueron observadas con un **FM‑1** físico. El checklist completo con la **SMK‑37 Pro** y los **dos FM‑1** sigue pendiente de verificación.
 
