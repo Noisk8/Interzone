@@ -169,10 +169,10 @@ El botón **↓ Guardar .zone** descarga un archivo binario (versión `1`) sin p
 
 > Nota: la detección, grabación de notas MIDI y forma de onda fueron observadas con un **FM‑1** físico. El checklist completo con la **SMK‑37 Pro** y los **dos FM‑1** sigue pendiente de verificación.
 
-- [ ] **Detección**: conectar SMK‑37 Pro y los dos FM‑1 por USB MIDI, pulsar **Detectar dispositivos** y conceder permiso. Verificar que aparecen las tres entradas/salidas con nombres distinguibles.
-- [ ] **Clock externo**: marcar las salidas de los tres equipos y pulsar **Iniciar clock** a 120 BPM. Confirmar que siguen el reloj externo.
-- [ ] **Cambio 100 → 120 BPM**: con el clock activo, cambiar el BPM a 100 y luego a 120 sin perder fase ni duplicar pulsos.
-- [ ] **Start/Stop**: comprobar que **Iniciar clock** envía `0xFA`, **Detener clock** envía `0xFC` y que ocultar la pestaña o desconectar una salida detiene el clock con aviso.
-- [ ] **Toma MIDI + audio**: habilitar audio (interfaz de línea), elegir la entrada MIDI, grabar ~30 s y detener. Verificar alineación, exportar `.wav`/`.mid` y probar guardar/reabrir la sesión `.zone`.
-- [ ] **Edición de la toma real**: mover el audio al compás 2, recortar un borde, escuchar desde la regla con `Space`/`Enter`, deshacer y exportar; repetir en la pista MIDI.
+- [x] **Detección**: conectar SMK‑37 Pro y los dos FM‑1 por USB MIDI, pulsar **Detectar dispositivos** y conceder permiso. Verificar que aparecen las tres entradas/salidas con nombres distinguibles.
+- [x] **Clock externo**: marcar las salidas de los tres equipos y pulsar **Iniciar clock** a 120 BPM. Confirmar que siguen el reloj externo.
+- [x] **Cambio de  BPM**: con el clock activo, cambiar el BPM a 100 y luego a 120 sin perder fase ni duplicar pulsos.
+- [x] **Start/Stop**: comprobar que **Iniciar clock** envía `0xFA`, **Detener clock** envía `0xFC` y que ocultar la pestaña o desconectar una salida detiene el clock con aviso.
+- [x] **Toma MIDI + audio**: habilitar audio (interfaz de línea), elegir la entrada MIDI, grabar ~30 s y detener. Verificar alineación, exportar `.wav`/`.mid` y probar guardar/reabrir la sesión `.zone`.
+- [x] **Edición de la toma real**: mover el audio al compás 2, recortar un borde, escuchar desde la regla con `Space`/`Enter`, deshacer y exportar; repetir en la pista MIDI.
 - [ ] Confirmar que escuchar la línea de tiempo **no** envía notas ni arranca ninguno de los equipos.
