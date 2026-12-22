@@ -778,3 +778,69 @@ test('Guardas de rendimiento: el bucle de render no vuelve a ser O(audio grabado
  // Ninguna API no clonable debe llegar al Worker
  assert.match(app,/function cloneableTake/);
 });
+
+test('Diario: reintenta exactamente el audio y MIDI pendientes, incluso si llegan datos durante la escritura',async()=>{
+ const backend=createMemoryAutosaveBackend();
+ const instruments=addInstrument([],{id:'a',portId:'p'});
+ const tracks=makeTracks(instruments,()=>48000);
+ const journal=await createLiveJournal({instruments},{backend});
+ const append=n=>{
+  routeMidiEvent(tracks,'p',n,[0x90,n,100]);
+  routeAudioChunk(tracks,'',{channels:2,left:Float32Array.of(n),right:Float32Array.of(-n)});
+ };
+ const put=backend.put;
+ backend.put=async()=>{throw new Error('Fallo transitorio');};
+ append(60);
+ assert.equal((await journal.flush({tracks},100)).ok,false);
+ backend.put=put;
+ const retry=journal.flush({tracks},200);
+ append(61);
+ assert.equal((await retry).ok,true);
+ const readTrack=async()=> (await recoverInterruptedTake({backend}))?.take.tracks[0];
+ assert.deepEqual((await readTrack())?.events.map(e=>e.bytes[1]),[60]);
+ assert.equal((await journal.flush({tracks},300)).ok,true);
+ const tr=await readTrack();
+ assert.deepEqual(tr.events.map(e=>e.bytes[1]),[60,61]);
+ assert.deepEqual(tr.chunks.map(c=>[c.left[0],c.right[0]]),[[60,-60],[61,-61]]);
+});
+
+test('Diario: no confirma deltas sin cabecera y se recupera al volver el almacenamiento',async()=>{
+ const backend=createMemoryAutosaveBackend(),put=backend.put;
+ backend.put=async()=>{throw new Error('Sin espacio');};
+ const instruments=addInstrument([],{id:'a',portId:'p'});
+ const tracks=makeTracks(instruments,()=>48000);
+ const journal=await createLiveJournal({instruments},{backend});
+ routeMidiEvent(tracks,'p',20,[0x90,60,100]);
+ assert.equal((await journal.flush({tracks},100)).ok,false);
+ backend.put=put;
+ assert.equal((await journal.flush({tracks},200)).ok,true);
+ assert.equal((await recoverInterruptedTake({backend}))?.take.events.length,1);
+});
+
+test('Diario: conserva el checkpoint anterior y rechaza flush simultáneo',async()=>{
+ const backend=createMemoryAutosaveBackend(),put=backend.put;
+ const instruments=addInstrument([],{id:'a',portId:'p'});
+ const tracks=makeTracks(instruments,()=>48000);
+ const journal=await createLiveJournal({instruments},{backend});
+ routeMidiEvent(tracks,'p',1,[0x90,60,100]);
+ await journal.flush({tracks},100);
+ const before=await backend.getAllEntries('live_journal');
+ backend.put=async()=>{throw new Error('Fallo transitorio');};
+ routeMidiEvent(tracks,'p',2,[0x90,61,100]);
+ assert.equal((await journal.flush({tracks},200)).ok,false);
+ assert.deepEqual(await backend.getAllEntries('live_journal'),before);
+ assert.equal((await saveAutosave(new ArrayBuffer(8),{backend})).ok,false);
+ assert.deepEqual(await backend.getAllEntries('live_journal'),before);
+ let release;
+ backend.put=async(...args)=>{
+  await new Promise(resolve=>{release=resolve;});
+  return put(...args);
+ };
+ const pending=journal.flush({tracks},300);
+ assert.equal((await journal.flush({tracks},300)).skipped,true);
+ release();
+ await pending;
+ backend.put=put;
+ await journal.flush({tracks},400);
+ assert.deepEqual((await recoverInterruptedTake({backend})).take.events.map(e=>e.bytes[1]),[60,61]);
+});

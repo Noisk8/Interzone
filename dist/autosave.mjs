@@ -88,11 +88,21 @@ function createIndexedDbBackend() {
     });
   }
   return {
-    async put(store, key, value) {
+    async put(store, key, value, { replaceJournal = false } = {}) {
       const db = await openDb();
       return new Promise((resolve, reject) => {
-        const tx = db.transaction(store, 'readwrite');
-        tx.objectStore(store).put(value, key);
+        // La instantánea y la retirada del diario deben confirmarse o revertirse juntas.
+        const stores = replaceJournal && store !== JOURNAL_STORE ? [store, JOURNAL_STORE] : store;
+        const tx = db.transaction(stores, 'readwrite');
+        try {
+          if (replaceJournal) tx.objectStore(JOURNAL_STORE).clear();
+          tx.objectStore(store).put(value, key);
+        } catch (err) {
+          tx.abort();
+          db.close();
+          reject(err);
+          return;
+        }
         tx.oncomplete = () => { db.close(); resolve(); };
         tx.onerror = () => { const err = tx.error || new Error('Error al escribir en IndexedDB.'); db.close(); reject(err); };
         tx.onabort = () => { const err = tx.error || new Error('Escritura abortada (cuota agotada).'); db.close(); reject(err); };
@@ -158,12 +168,23 @@ function formatStorageError(err) {
   return `No se pudo guardar en almacenamiento local: ${err.message || err}`;
 }
 
+async function replaceJournal(backend, store, key, value) {
+  if (backend === defaultBackend) {
+    return backend.put(store, key, value, { replaceJournal: true });
+  }
+  if (store === JOURNAL_STORE) await backend.clear(JOURNAL_STORE);
+  await backend.put(store, key, value);
+  if (store !== JOURNAL_STORE) await backend.clear(JOURNAL_STORE);
+}
+
 export async function saveAutosave(buffer, { backend = defaultBackend, onError = null } = {}) {
-  if (!backend) return { ok: false, unavailable: true };
+  if (!backend) {
+    onError?.('Almacenamiento local no disponible. Exporta tu sesión .zone.');
+    return { ok: false, unavailable: true };
+  }
   try {
     const savedAt = Date.now();
-    await backend.put(SNAPSHOT_STORE, SNAPSHOT_KEY, { savedAt, buffer });
-    await backend.clear(JOURNAL_STORE);
+    await replaceJournal(backend, SNAPSHOT_STORE, SNAPSHOT_KEY, { savedAt, buffer });
     return { ok: true, savedAt };
   } catch (err) {
     const message = formatStorageError(err);
@@ -202,27 +223,29 @@ export async function createLiveJournal(
   let seq = 0;
   let busy = false;
 
-  if (backend) {
-    try {
-      await backend.clear(JOURNAL_STORE);
-      await backend.put(JOURNAL_STORE, HEADER_KEY, {
-        active: true,
-        startedAt: Date.now(),
-        bpm,
-        latencyMs,
-        instruments: instruments.map((i) => ({ ...i })),
-        tempos: tempos.slice(),
-      });
-    } catch (err) {
-      onError?.(formatStorageError(err), err);
-    }
+  const header = {
+    active: true, startedAt: Date.now(), bpm, latencyMs,
+    instruments: instruments.map(i => ({ ...i })), tempos: tempos.slice(),
+  };
+  let ready = false;
+  async function initialize() {
+    if (!backend) throw new Error('Almacenamiento local no disponible.');
+    await replaceJournal(backend, JOURNAL_STORE, HEADER_KEY, header);
+    ready = true;
+  }
+  try {
+    await initialize();
+  } catch (err) {
+    onError?.(formatStorageError(err), err);
   }
 
   async function flush(take, elapsedMs) {
     if (!backend || !take || busy) return { ok: false, skipped: true };
     busy = true;
     try {
+      if (!ready) await initialize();
       const trackDeltas = [];
+      const pending = [];
       for (const tr of take.tracks || []) {
         const key = tr.instId || String(tr.index || 0);
         const eCur = eventCursors.get(key) || 0;
@@ -242,17 +265,22 @@ export async function createLiveJournal(
           events: newEvents.map((e) => ({ ms: e.ms, bytes: e.bytes.slice() })),
           chunks: clonedChunks,
         });
-        eventCursors.set(key, tr.events.length);
-        chunkCursors.set(key, tr.chunks.length);
+        pending.push({ key, events: tr.events.length, chunks: tr.chunks.length });
       }
       const savedAt = Date.now();
-      const deltaKey = `delta-${String(++seq).padStart(6, '0')}`;
+      const deltaKey = `delta-${String(seq + 1).padStart(6, '0')}`;
       await backend.put(JOURNAL_STORE, deltaKey, {
         savedAt,
         elapsedMs: Math.max(20, elapsedMs || 0),
         tempos: (take.tempos || []).slice(),
         tracks: trackDeltas,
       });
+      // Solo confirmar el prefijo copiado: la captura sigue creciendo durante el await.
+      for (const cursor of pending) {
+        eventCursors.set(cursor.key, cursor.events);
+        chunkCursors.set(cursor.key, cursor.chunks);
+      }
+      seq++;
       return { ok: true, savedAt, seq };
     } catch (err) {
       const message = formatStorageError(err);

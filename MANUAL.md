@@ -101,6 +101,10 @@ El área central contiene la línea de tiempo desplazable horizontalmente con **
 | **Pistas `AUDIO 01..10`** | Ubicadas inmediatamente debajo de su `MIDI N` correspondiente y con **el mismo color de instrumento**. Incluyen medidor de nivel en vivo, forma de onda coloreada, LCD de frecuencia/canales e indicador **CLIP** de saturación (`>= 0.99`). |
 | **Estado de sesión y autoguardado** | Resume la toma multipista actual e indica la hora real del último guardado en **IndexedDB** ([`dist/autosave.mjs`](./dist/autosave.mjs)), incluyendo un **diario incremental en vivo cada 2 s** durante la grabación para recuperar tomas interrumpidas y avisos explícitos si se agota el almacenamiento local. |
 
+**Recuperación local.** Al abrir la aplicación en el mismo navegador y origen se restaura también una sesión con un solo instrumento y sin toma. Durante la grabación, «pendiente de autoguardado» significa que todavía no hay una escritura confirmada. «Grabación protegida» cubre los datos guardados hasta la hora indicada, no los segundos posteriores.
+
+Si falla una escritura, el siguiente intento incluye el audio y los eventos MIDI pendientes. Al detener, se intenta guardar el último tramo antes de reemplazar el diario por la sesión completa. Si aparece **fallo de autoguardado**, no cierres la pestaña: detén la toma y exporta un archivo `.zone` antes de seguir. Si se interrumpe la grabación, solo se puede recuperar lo que llegó a guardarse.
+
 ## 5. Conectar dispositivos (Dispositivos y ruteo)
 
 ![Panel Dispositivos y ruteo con las secciones MIDI y Audio desplegadas](./docs/screenshots/interzone-dispositivos.png)
@@ -197,3 +201,9 @@ El botón **↓ Guardar .zone** descarga un archivo binario (versión `1`) sin p
 - [x] **Toma MIDI + audio**: habilitar audio (interfaz de línea), elegir la entrada MIDI, grabar ~30 s y detener. Verificar alineación, exportar `.wav`/`.mid` y probar guardar/reabrir la sesión `.zone`.
 - [x] **Edición de la toma real**: mover el audio al compás 2, recortar un borde, escuchar desde la regla con `Space`/`Enter`, deshacer y exportar; repetir en la pista MIDI.
 - [ ] Confirmar que escuchar la línea de tiempo **no** envía notas ni arranca ninguno de los equipos.
+
+### Pruebas locales sin hardware
+
+- `node --test test.mjs`: pruebas de módulos, incluidas escrituras fallidas y reintentos.
+- `node stress-test.mjs`: cinco minutos simulados a 48 kHz en dos pistas, con diez fallos de escritura. Compara las muestras y los eventos recuperados con los originales. No mide el tiempo real de captura.
+- `node browser-test.mjs`: requiere Playwright disponible para Node y Chromium instalado (opcionalmente, indica su ejecutable con `CHROME_BIN`). Usa un perfil temporal y dispositivos simulados. Comprueba la reapertura con IndexedDB, incluso después de abortar transacciones. No accede a las sesiones personales.

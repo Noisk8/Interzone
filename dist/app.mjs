@@ -25,7 +25,12 @@ const mono=performance;
 const project=createProject({initialBpm:120,initialLatencyMs:0});
 
 let engine,access,chosen=new Set(),uncheckedClockNames=new Set(),outputs=[],transportLoop=null,take=null,audio=null,audioBusy=false;
-let unsavedChanges=false,autosaveTimer=null,liveJournal=null,liveFlushTimer=null;
+let unsavedChanges=false,autosaveTimer=null,liveFlushTimer=null;
+// Una instantánea anterior nunca debe retirar el diario de una toma posterior.
+let storageTail=Promise.resolve();
+function queueStorage(operation){
+ storageTail=storageTail.then(operation).catch(err=>onStorageFailure(err.message||String(err)));
+}
 const notifyTransport=m=>$('transport').textContent=m;
 
 fetch('./clock.wasm')
@@ -425,14 +430,19 @@ ui('audio',()=>openAudio($('device').value||''));
 $('device').onchange=()=>openAudio($('device').value);
 
 // ---- Grabación con inicio programado por frame y diario incremental en vivo ----
-function startLiveAutosaveLoop(){
+function startLiveAutosaveLoop(recording){
  stopLiveAutosaveLoop();
- liveFlushTimer=setInterval(async()=>{
-  if(!take||take.done||!liveJournal)return;
-  const elapsed=Math.max(0,mono.now()-take.zero);
-  if(elapsed<50)return;
-  const res=await liveJournal.flush(take,elapsed);
-  if(res.ok)$('session-mode').textContent=`Grabación protegida · guardado ${fmtClockTime(res.savedAt)}`;
+ let queued=false;
+ liveFlushTimer=setInterval(()=>{
+  if(queued||recording!==take||recording.done)return;
+  queued=true;
+  queueStorage(async()=>{
+   try{
+    if(recording!==take||recording.done)return;
+    const res=await recording.journal.flush(recording,mono.now()-recording.zero);
+    if(res.ok&&recording===take&&!recording.done)$('session-mode').textContent=`Grabación protegida · guardado ${fmtClockTime(res.savedAt)}`;
+   }finally{queued=false;}
+  });
  },2000);
 }
 function stopLiveAutosaveLoop(){if(liveFlushTimer!==null){clearInterval(liveFlushTimer);liveFlushTimer=null;}}
@@ -463,10 +473,14 @@ function activateRecordingTake(startZeroMs=mono.now()){
   const delayFrames=Math.round(waitMs*c.ctx.sampleRate/1000);
   c.node.port.postMessage({cmd:'start',id:take.zero,delayFrames});
  }
- void createLiveJournal(
-  {bpm:project.bpm,latencyMs:project.latencyMs,instruments:project.instruments,tempos:take.tempos},
-  {onError:onStorageFailure}
- ).then(j=>{liveJournal=j;startLiveAutosaveLoop();});
+ clearTimeout(autosaveTimer);
+ const recording=take;
+ const header={bpm:project.bpm,latencyMs:project.latencyMs,instruments:project.instruments.map(i=>({...i})),tempos:take.tempos.slice()};
+ $('session-mode').textContent='Grabando · pendiente de autoguardado';
+ queueStorage(async()=>{
+  recording.journal=await createLiveJournal(header,{onError:onStorageFailure});
+ });
+ startLiveAutosaveLoop(recording);
  take.limit=setTimeout(end,300000);
  renderInstruments();drawNeeded=true;
 }
@@ -504,7 +518,11 @@ function end(){
  if(take.zero>mono.now()){
   // Cancelada durante los últimos milisegundos previos al pulso 1
   for(const c of take.caps){try{c.node.port.postMessage({cmd:'stop',id:take.zero});}catch{}}
-  void liveJournal?.clear();liveJournal=null;take=null;
+  const cancelled=take;
+  clearTimeout(cancelled.limit);
+  queueStorage(()=>cancelled.journal?.clear());
+  take=null;
+  $('session-mode').textContent='Grabación cancelada';
   if(!transport.midiClock&&!metroOn){transport.stop('Detenido');stopTransportLoop();}
   for(const id of ['record','input','audio','midi','demo'])$(id).disabled=false;
   $('end').disabled=true;$('take').textContent='Grabación cancelada';renderInstruments();return;
@@ -520,7 +538,7 @@ function end(){
 
 function finish(){
  if(!take)return;
- clearTimeout(take.flush);stopLiveAutosaveLoop();liveJournal=null;
+ clearTimeout(take.flush);stopLiveAutosaveLoop();
  const t0=take.tracks?.[0];
  if(t0){take.channels=t0.channels;take.rate=t0.rate??take.rate;take.events=t0.events;take.chunks=t0.chunks;}
  for(const tr of take.tracks||[])tr.duration=take.duration;
@@ -528,6 +546,11 @@ function finish(){
  for(const id of ['record','input','audio','midi','demo'])$(id).disabled=false;
  $('device').disabled=!audio;
  displayClip(finished);
+ // Conserva también la cola final si la instantánea completa no cabe.
+ queueStorage(async()=>{
+  await finished.journal?.flush(finished,finished.duration);
+  delete finished.journal;
+ });
  scheduleAutosave(true);
 }
 
@@ -593,15 +616,17 @@ function exportInstrumentStem(instId,kind){
 
 function scheduleAutosave(immediate=false){
  clearTimeout(autosaveTimer);
- const run=async()=>{
-  if(take){if(liveJournal)await liveJournal.flush(take,Math.max(0,mono.now()-take.zero));return;}
+ const run=()=>{
+  if(take)return;
   try{
    const buf=serializeSession({
     name:'Sesión INTERZONE',bpm:project.bpm,latencyMs:project.latencyMs,
     instruments:project.instruments,take:project.saved||null,clips:project.hist.present
    });
-   const res=await saveAutosave(buf,{onError:onStorageFailure});
-   if(res.ok&&!project.saved?.demo)$('session-mode').textContent=`Autoguardado local · ${fmtClockTime(res.savedAt)}`;
+   queueStorage(async()=>{
+    const res=await saveAutosave(buf,{onError:onStorageFailure});
+    if(res.ok&&!take&&!project.saved?.demo)$('session-mode').textContent=`Autoguardado local · ${fmtClockTime(res.savedAt)}`;
+   });
   }catch(err){onStorageFailure(err.message||String(err));}
  };
  if(immediate)void run();else autosaveTimer=setTimeout(run,350);
@@ -1171,11 +1196,9 @@ requestAnimationFrame(render);
   if(draftSaved?.buffer){
    try{
     const restored=parseSession(draftSaved.buffer);
-    if(restored.take||restored.instruments?.length>1||restored.instruments?.[0]?.audioDeviceId===NO_AUDIO){
-     applyLoadedSession(restored);
-     $('session-mode').textContent=`Sesión restaurada · ${fmtClockTime(draftSaved.savedAt||Date.now())}`;
-     status('Sesión anterior restaurada automáticamente.');
-    }
+    applyLoadedSession(restored);
+    $('session-mode').textContent=`Sesión restaurada · ${fmtClockTime(draftSaved.savedAt||Date.now())}`;
+    status('Sesión anterior restaurada automáticamente.');
    }catch{}
   }
  }
