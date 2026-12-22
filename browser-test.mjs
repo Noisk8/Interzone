@@ -112,3 +112,36 @@ test('Detener antes del primer intervalo conserva el diario si se aborta la inst
  const recovered=await open();
  assert.match(await recovered.textContent('#take'),/recuperada .*1 eventos MIDI/);
 });
+
+test('Cancelar justo antes del primer pulso conserva un ajuste pendiente',async t=>{
+ const open=await workstation(t);
+ const page=await open();
+ await page.locator('#audioinfo').filter({hasText:'Hz'}).waitFor({state:'attached'});
+ await page.evaluate(()=>{
+  document.querySelector('#countin').checked=true;
+  // El último pulso de la cuenta se anuncia unos 500 ms antes del inicio.
+  const label=document.querySelector('#take');
+  const count=new MutationObserver(()=>{
+   if(!label.textContent.includes('4/4'))return;
+   count.disconnect();
+   setTimeout(()=>{
+    const latency=document.querySelector('#latency');
+    latency.value='19';
+    latency.dispatchEvent(new Event('change'));
+   },300);
+  });
+  count.observe(label,{childList:true});
+  const mode=document.querySelector('#session-mode');
+  const cancel=new MutationObserver(()=>{
+   if(!mode.textContent.includes('pendiente de autoguardado'))return;
+   cancel.disconnect();
+   document.querySelector('#end').click();
+  });
+  cancel.observe(mode,{childList:true});
+ });
+ await page.click('#record');
+ await page.locator('#take').filter({hasText:'Grabación cancelada'}).waitFor();
+ await page.locator('#session-mode').filter({hasText:'Autoguardado local'}).waitFor({timeout:2000});
+ await page.close();
+ assert.equal(await (await open()).inputValue('#latency'),'19');
+});

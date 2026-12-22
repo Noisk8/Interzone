@@ -82,6 +82,7 @@ const transport=createTransport({
  },
  onCountInDone(){
   if(take&&!take.done){
+   project.saved=null;
    const nm=take.tracks.filter(t=>t.portId).length,na=take.tracks.filter(t=>t.deviceKey!==null).length;
    $('take').textContent=`Grabando ${nm} pista(s) MIDI y ${na} pista(s) de audio…`;
   }
@@ -457,7 +458,9 @@ function activateRecordingTake(startZeroMs=mono.now()){
   events:t0.events,chunks:t0.chunks,channels:1,
   rate:t0.rate??tracks.find(t=>t.rate)?.rate??48000,done:false
  };
- project.saved=null;trackCaches.clear();
+ // Hasta el pulso inicial la cuenta puede cancelarse sin sustituir la toma anterior.
+ if(startZeroMs<=mono.now())project.saved=null;
+ trackCaches.clear();
  take.caps=[...new Set(tracks.map(t=>t.deviceKey).filter(k=>k!==null))].map(k=>captures.get(k)).filter(Boolean);
  for(const c of take.caps)c.xrunBase=c.xruns||0;
  budgetWarned=false;
@@ -523,6 +526,7 @@ function end(){
   queueStorage(()=>cancelled.journal?.clear());
   take=null;
   $('session-mode').textContent='Grabación cancelada';
+  scheduleAutosave(true);
   if(!transport.midiClock&&!metroOn){transport.stop('Detenido');stopTransportLoop();}
   for(const id of ['record','input','audio','midi','demo'])$(id).disabled=false;
   $('end').disabled=true;$('take').textContent='Grabación cancelada';renderInstruments();return;
