@@ -844,3 +844,15 @@ test('Diario: conserva el checkpoint anterior y rechaza flush simultáneo',async
  await journal.flush({tracks},400);
  assert.deepEqual((await recoverInterruptedTake({backend})).take.events.map(e=>e.bytes[1]),[60,61]);
 });
+
+test('Clock: una pausa que agota la reserva detiene el transporte sin reenviar pulsos vencidos',()=>{
+ const ticks=[];
+ const transport=createTransport({lookaheadMs:180,onMidiTick:t=>ticks.push(t)});
+ transport.start({now:0,initialBpm:120,sendMidiClock:true});
+ transport.advance(0);
+ const queued=ticks.length;
+ assert.ok(queued>0);
+ assert.equal(transport.advance(400),false);
+ assert.equal(transport.active,false);
+ assert.equal(ticks.length,queued);
+});

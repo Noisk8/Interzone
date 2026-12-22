@@ -61,16 +61,21 @@ function metroClick(accent,whenPerfMs=mono.now()){
  }catch{}
 }
 
+// La cola Web MIDI sigue entregando pulsos aunque la UI deje de atender al Worker.
+const midiReserveMs=180;
+let queuedUntil=0;
 const transport=createTransport({
  clockMs:b=>engine?engine.clock_ms(b):defaultClockMs(b),
- onMidiStart(t){for(const p of outputs)p.send([0xfa],t);},
- onMidiTick(t){for(const p of outputs)p.send([0xf8],t);},
+ onMidiStart(t){queuedUntil=t;for(const p of outputs)p.send([0xfa],t);},
+ onMidiTick(t){queuedUntil=t;for(const p of outputs)p.send([0xf8],t);},
  onMidiStop(reason){
-  sendMidiStop(outputs,mono.now(),transport.lookaheadMs);
+  const now=mono.now();
+  const drainMs=Math.max(transport.lookaheadMs,queuedUntil-now);
+  sendMidiStop(outputs,now,drainMs);
+  transport.setLookahead(70);
   outputs=[];$('stop').disabled=true;notifyTransport(reason);ports();
-  // Chrome no puede cancelar el 0xFC diferido (+82 ms): bloquea el reinicio hasta que haya salido,
-  // así un Start inmediato nunca es anulado por un Stop atrasado.
-  $('start').disabled=true;setTimeout(()=>{if(!transport.midiClock)$('start').disabled=false;},transport.lookaheadMs+50);
+  // Respeta también los pulsos ya encolados antes de reducir la ventana adaptable.
+  $('start').disabled=true;setTimeout(()=>{if(!transport.midiClock)$('start').disabled=false;},drainMs+50);
  },
  onCountIn(beatNum,total,accent,whenMs){
   $('take').textContent=`Cuenta regresiva: ${beatNum}/${total}`;
@@ -91,7 +96,7 @@ const transport=createTransport({
  onDrift(){if(!take)stopTransportLoop();}
 });
 
-// Latido del planificador en un Worker (no se estrangula con el DOM ocupado ni en segundo plano).
+// El Worker genera el latido; advance y send se ejecutan en el hilo principal.
 const perf=createPerfMonitor();
 let lastTickAt=0;
 const heartbeat=createHeartbeat({
@@ -155,6 +160,7 @@ ui('start',async()=>{
   await Promise.all(outputs.map(p=>p.open()));
   if(document.hidden)throw Error('Mantén abierta la pestaña.');
   applyTempo();
+  transport.setLookahead(Math.max(midiReserveMs,transport.lookaheadMs));
   lastClockStartMs=mono.now();
   transport.start({now:lastClockStartMs,initialBpm:project.bpm,sendMidiClock:true,countIn:0,leadMs:20});
   ensureTransportLoop();$('stop').disabled=false;ports();
@@ -1146,7 +1152,7 @@ function render(now){
 function updatePerf(now){
  const fr=perf.stats('frame'),jit=perf.stats('lateness');
  if(transport.active&&jit.n>=40){
-  const next=adaptiveLookahead({p99Lateness:jit.p99,loopIntervalMs:12,current:transport.lookaheadMs});
+  const next=adaptiveLookahead({p99Lateness:jit.p99,loopIntervalMs:12,current:transport.lookaheadMs,min:transport.midiClock?midiReserveMs:40});
   if(next!==transport.lookaheadMs)transport.setLookahead(next);
  }
  let bytes=0,xr=0;

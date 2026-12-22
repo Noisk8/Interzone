@@ -1,5 +1,5 @@
 # Recording reliability — recoverable multitrack recording under load
-Branch: fix/recording-reliability from 694844e · ask-on-risk · forecast ~380 lines; committed 0.
+Branch: fix/recording-reliability from 694844e · ask-on-risk · forecast ~380 lines; committed 503 (464 + 39).
 Checks: node --test test.mjs; node browser-test.mjs; node stress-test.mjs.
 
 ## Specs
@@ -10,8 +10,8 @@ Checks: node --test test.mjs; node browser-test.mjs; node stress-test.mjs.
 - S5 “Automatizar pruebas completas en navegador, no solamente de módulos individuales.” Drive browser recording, reload and recovery using isolated storage.
 
 ## Tasks
-- T1 S1,S2,S4,S5 inline (shared recovery path and browser fixture, mapped audit), verified; Risk: items 1,4 (journal lifetime and write ordering); commit pending.
-- T2 S3,S5 inline (reuse T1 browser harness), pending; Risk: item 4 (clock scheduling); commit pending.
+- T1 S1,S2,S4,S5 inline (shared recovery path and browser fixture, mapped audit), verified; Risk: items 1,4 (journal lifetime and write ordering); 0a09bc9 + 3414c80.
+- T2 S3,S5 inline (reuse T1 browser harness), software verified, hardware blocked; Risk: item 4 (clock scheduling); commit pending.
 
 ## Log
 L1 2026-12-22:
@@ -87,3 +87,7 @@ L1 2026-12-22:
 
 L2 Baseline: 45 Node cases pass. ALSA has no /dev/snd/seq, amidi reports no sound card. No physical measurement possible here.
 L3 T1 RED: dropped note and missing header after put failure; Chromium reopened 120 instead of 139 BPM and no take after transaction abort. GREEN: node test.mjs 48/48; node --test test.mjs and focused Diario: pass. Playwright Chromium with simulated audio and MIDI 3/3, including aborted final snapshot. Accelerated 300 s x 2 mono tracks at 48 kHz, 4800 events, 10 write failures: exact recovery. Independent differential: baseline [60], candidate [60,61]. No new UI feature or format. Rollback: revert recovery unit with app, autosave, tests and manual together.
+L4 0a09bc9 high risk RDD granted; correction 3414c80 RED then GREEN: cancelled count-in persists 19 ms setting. Chromium 4/4; Node 48/48. Review approved, acknowledged. Shared journal is for one active tab only; injected storage backends lack the default IndexedDB atomicity. Extra lines reflect integration tests and this log.
+L5 T2 starting. Reuse isolated browser, simulated timestamps only. Physical loopback requires an attached MIDI interface.
+L6 T2 RED Chromium: 120 ms UI stall stopped the clock. GREEN: five Chromium scenarios plus one stats test pass; Node 49/49, node --test test.mjs and stress check pass. Independent differential verifies 120 ms continuity, 400 ms safe stop. Rollback: revert clock, harness and manual together.
+L7 Physical timing not measured. No ALSA device; headless Web MIDI permission denied during missing-port probe. Optional --loopback now requires visible Chromium and manual permission with a dedicated cable; not run here. Next: collect real measurements per MANUAL.md.

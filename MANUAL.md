@@ -120,6 +120,8 @@ El panel desplegable **Dispositivos y ruteo** está debajo del arreglo y agrupa 
 5. El indicador inferior muestra la última actividad MIDI recibida o `Sin actividad MIDI`.
 6. Mantén la pestaña visible mientras envías clock: si se oculta o se desconecta una salida, el reloj se detiene automáticamente.
 
+Durante el envío, el navegador programa pulsos con una ventana mínima de 180 ms para tolerar pausas breves de la interfaz. Los cambios de tempo no modifican pulsos ya enviados a la cola. Un bloqueo más largo aún puede detener el reloj. El indicador de jitter de la interfaz mide el retraso del planificador, no el del cable MIDI.
+
 ### Sección Audio (derecha)
 
 1. Conecta las salidas de línea de tus sintetizadores a tu interfaz de audio.
@@ -207,3 +209,13 @@ El botón **↓ Guardar .zone** descarga un archivo binario (versión `1`) sin p
 - `node --test test.mjs`: pruebas de módulos, incluidas escrituras fallidas y reintentos.
 - `node stress-test.mjs`: cinco minutos simulados a 48 kHz en dos pistas, con diez fallos de escritura. Compara las muestras y los eventos recuperados con los originales. No mide el tiempo real de captura.
 - `node browser-test.mjs`: requiere Playwright disponible para Node y Chromium instalado (opcionalmente, indica su ejecutable con `CHROME_BIN`). Usa un perfil temporal y dispositivos simulados. Comprueba la reapertura con IndexedDB, incluso después de abortar transacciones. No accede a las sesiones personales.
+
+### Medición opcional con retorno MIDI físico
+
+Conecta por cable una salida MIDI a una entrada libre de la interfaz. Usa puertos dedicados, sin eco, secuenciadores ni otras fuentes de reloj. Cierra otras sesiones de Interzone antes de medir. En un entorno gráfico con Playwright y Chromium completo, sustituye los nombres por los que muestra Web MIDI:
+
+```sh
+node --test-name-pattern="Retorno MIDI físico" browser-test.mjs --loopback "Nombre de salida" "Nombre de entrada"
+```
+
+Concede el permiso MIDI en la ventana de Chromium y mantenla visible. La prueba requiere una coincidencia exacta y única por puerto. Envía 241 pulsos de reloj a 120 BPM durante unos 5 s, sin mensajes de inicio, parada ni notas. Compara la hora de envío programada con la marca de tiempo del retorno. Informa mediana, percentil 99 y máximo en ms de la latencia de ida y vuelta (`roundTripMs`) y del error absoluto de intervalo (`intervalErrorMs`). Si faltan o sobran pulsos, descarta la medición. No mide la latencia de audio ni la de un sintetizador.
