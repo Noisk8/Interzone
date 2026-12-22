@@ -1,5 +1,5 @@
 # Recording reliability — recoverable multitrack recording under load
-Branch: fix/recording-reliability from 694844e · ask-on-risk · forecast ~380 lines; committed 503 (464 + 39).
+Branch: fix/recording-reliability from 694844e · ask-on-risk · forecast ~380 lines; implementation 665 (464 + 39 + 162).
 Checks: node --test test.mjs; node browser-test.mjs; node stress-test.mjs.
 
 ## Specs
@@ -11,7 +11,7 @@ Checks: node --test test.mjs; node browser-test.mjs; node stress-test.mjs.
 
 ## Tasks
 - T1 S1,S2,S4,S5 inline (shared recovery path and browser fixture, mapped audit), verified; Risk: items 1,4 (journal lifetime and write ordering); 0a09bc9 + 3414c80.
-- T2 S3,S5 inline (reuse T1 browser harness), software verified, hardware blocked; Risk: item 4 (clock scheduling); commit pending.
+- T2 S3,S5 inline (reuse T1 browser harness), software verified, hardware blocked; Risk: item 4 (clock scheduling); aea2c50.
 
 ## Log
 L1 2026-12-22:
@@ -91,3 +91,4 @@ L4 0a09bc9 high risk RDD granted; correction 3414c80 RED then GREEN: cancelled c
 L5 T2 starting. Reuse isolated browser, simulated timestamps only. Physical loopback requires an attached MIDI interface.
 L6 T2 RED Chromium: 120 ms UI stall stopped the clock. GREEN: five Chromium scenarios plus one stats test pass; Node 49/49, node --test test.mjs and stress check pass. Independent differential verifies 120 ms continuity, 400 ms safe stop. Rollback: revert clock, harness and manual together.
 L7 Physical timing not measured. No ALSA device; headless Web MIDI permission denied during missing-port probe. Optional --loopback now requires visible Chromium and manual permission with a dedicated cable; not run here. Next: collect real measurements per MANUAL.md.
+L8 aea2c50 high risk RDD granted, approved and acknowledged. Advisory: committed test covers early stall only. Extra isolated Chromium check after 160 messages passed with 190 scheduled pulses and 180 ms lookahead; no physical timing inferred. No source changes after approval. Hardware loopback remains pending.
