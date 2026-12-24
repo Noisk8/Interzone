@@ -611,7 +611,7 @@ test('Guardas estáticas: ninguna API opcional de Web MIDI se llama sin protecci
 
 test('Guardas estáticas: los catch silenciosos no pueden aumentar (se debe informar al usuario)',()=>{
  let total=0;
- for(const f of ['app','autosave','project','rack','instruments','clips','session','transport','codec','arrange']){
+ for(const f of ['app','autosave','project','rack','instruments','clips','session','transport','codec','arrange','desktop-bridge']){
   const src=readFileSync(new URL(`./dist/${f}.mjs`,import.meta.url),'utf8');
   total+=(src.match(/catch\s*(\([^)]*\))?\s*\{\s*\}/g)||[]).length;
  }
@@ -1261,4 +1261,108 @@ test('P2-4: MANUAL.md documenta el esquema multipista completo de .zone (instrum
  for(const term of ['latencyMs','instruments','take.tracks','pcmIndex','instId']){
   assert.ok(manual.includes(term),`MANUAL.md debe documentar ${term} en el formato .zone`);
  }
+});
+
+// =====================================================================
+// Desktop (Tauri v2 + Rust cpal/midir): puente dual zero-npm sin regresiones web
+// =====================================================================
+import {isDesktopRuntime,createDesktopBridge} from './dist/desktop-bridge.mjs';
+
+test('Desktop Bridge: detecta Tauri v2, expone Web MIDI sobre midir, delega clock 24 PPQN y rutea audio cpal + disco atómico',async()=>{
+ assert.equal(isDesktopRuntime({}),false);
+ assert.equal(isDesktopRuntime({__TAURI__:{core:{invoke:()=>{}}}}),true);
+
+ const calls=[];
+ const listeners=new Map();
+ const fakeDisk=new Map();
+ const mockTauri={
+  core:{
+   async invoke(cmd,args={}){
+    calls.push({cmd,args});
+    if(cmd==='midi_list_ports'){
+     return {
+      inputs:[{id:'alsa-in-0',name:'SMK-37 Pro MIDI 1'}],
+      outputs:[{id:'alsa-out-0',name:'FM-1 Synth A'},{id:'alsa-out-1',name:'FM-1 Synth B'}]
+     };
+    }
+    if(cmd==='audio_list_inputs'){
+     return [{id:'pw-focusrite',name:'PipeWire · Focusrite Scarlett 2i2',sampleRate:48000,channels:2}];
+    }
+    if(cmd==='audio_open_input'){
+     return {deviceKey:args.deviceId||'',label:'PipeWire · Focusrite Scarlett 2i2',sampleRate:48000,baseLatencyMs:2.7};
+    }
+    if(cmd==='storage_autosave_write'){
+     fakeDisk.set('autosave',{savedAt:1700000000000,bytes:Uint8Array.from(args.bytes)});
+     return {savedAt:1700000000000};
+    }
+    if(cmd==='storage_autosave_read'){
+     const hit=fakeDisk.get('autosave');
+     return hit?{savedAt:hit.savedAt,bytes:[...hit.bytes]}:null;
+    }
+    if(cmd==='storage_export_file'){
+     return {saved:true,path:'/tmp/'+args.defaultName};
+    }
+    return {ok:true};
+   }
+  },
+  event:{
+   async listen(eventName,handler){
+    listeners.set(eventName,handler);
+    return ()=>listeners.delete(eventName);
+   }
+  }
+ };
+
+ const bridge=createDesktopBridge({__TAURI__:mockTauri});
+ assert.equal(bridge.active,true);
+ assert.equal(bridge.maxTakeMs,3600000,'en Desktop con streaming nativo el límite sube a 60 min');
+
+ // 1) Fachada MIDIAccess compatible con Web MIDI sobre Rust midir
+ const access=await bridge.requestMIDIAccess();
+ assert.equal(access.inputs.size,1);
+ assert.equal(access.outputs.size,2);
+ assert.equal(access.inputs.get('alsa-in-0').name,'SMK-37 Pro MIDI 1');
+
+ const receivedMidi=[];
+ access.inputs.get('alsa-in-0').onmidimessage=ev=>receivedMidi.push(ev);
+ listeners.get('iz://midi-in')({payload:{portId:'alsa-in-0',timeStampMs:125.5,bytes:[0x90,60,112]}});
+ assert.equal(receivedMidi.length,1);
+ assert.deepEqual([...receivedMidi[0].data],[0x90,60,112]);
+ near(receivedMidi[0].timeStamp,125.5);
+
+ // 2) Reloj MIDI nativo 24 PPQN en hilo Rust (sin enviar 24 IPCs/negra desde JS)
+ await bridge.startNativeClock({bpm:128.5,outputIds:['alsa-out-0','alsa-out-1']});
+ await bridge.setNativeClockBpm(132);
+ await bridge.stopNativeClock();
+ assert.deepEqual(
+  calls.filter(c=>c.cmd.startsWith('midi_clock_')).map(c=>c.cmd),
+  ['midi_clock_start','midi_clock_set_bpm','midi_clock_stop']
+ );
+
+ // 3) Captura nativa cpal con el mismo contrato de onCapture que AudioWorklet
+ const audioEvents=[];
+ const devs=await bridge.listAudioInputs();
+ assert.equal(devs[0].id,'pw-focusrite');
+ const cap=await bridge.openAudioCapture('pw-focusrite',data=>audioEvents.push(data));
+ assert.equal(cap.ctx.sampleRate,48000);
+ await cap.startTake({id:1000,delayFrames:120});
+ listeners.get('iz://audio-meter')({payload:{deviceKey:'pw-focusrite',peak:0.75,xruns:0}});
+ listeners.get('iz://audio-chunk')({
+  payload:{deviceKey:'pw-focusrite',id:1000,channels:2,left:[0.25,-0.25],right:[0.5,-0.5]}
+ });
+ await cap.stopTake(1000);
+ listeners.get('iz://audio-stopped')({payload:{deviceKey:'pw-focusrite',id:1000}});
+ assert.equal(audioEvents.length,3);
+ near(audioEvents[0].peak,0.75);
+ near(audioEvents[1].left[0],0.25);
+ near(audioEvents[1].right[0],0.5);
+ assert.equal(audioEvents[2].stop,true);
+
+ // 4) Persistencia atómica nativa a disco (.zone) sin límite de cuota IndexedDB
+ const sampleZone=new Uint8Array([90,79,78,69,1,2,3,4]).buffer;
+ const saved=await bridge.saveNativeAutosave(sampleZone);
+ assert.equal(saved.ok,true);
+ const loaded=await bridge.loadNativeAutosave();
+ assert.deepEqual([...new Uint8Array(loaded.buffer)],[90,79,78,69,1,2,3,4]);
+ await bridge.dispose();
 });

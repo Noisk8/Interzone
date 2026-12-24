@@ -18,10 +18,12 @@ import {createPeakCache,buildPeakCache} from './peaks.mjs';
 import {createPerfMonitor,adaptiveLookahead,estimateTakeBytes,defaultBudgetBytes,memoryStatus,fmtMB,createPaintGovernor} from './perf.mjs';
 import {createHeartbeat} from './heartbeat.mjs';
 import {renderMaster,renderStem} from './render-offline.mjs';
+import {createDesktopBridge} from './desktop-bridge.mjs';
 
 const $=id=>document.getElementById(id),ui=(id,fn)=>$(id)?.addEventListener('click',fn);
 const status=(m,error=false)=>{$('status').textContent=m;$('status').className=error?'error':'';};
 const mono=performance;
+const desktop=createDesktopBridge();
 const project=createProject({initialBpm:120,initialLatencyMs:0});
 
 let engine,access,chosen=new Set(),uncheckedClockNames=new Set(),outputs=[],take=null,audio=null,audioBusy=false,activeRecLock=null;
@@ -37,7 +39,7 @@ const notifyTransport=m=>$('transport').textContent=m;
 fetch('./clock.wasm')
  .then(r=>{if(!r.ok)throw Error(r.status);return r.arrayBuffer();})
  .then(b=>WebAssembly.instantiate(b))
- .then(o=>{engine=o.instance.exports;notifyTransport('Detenido · motor WASM listo');})
+ .then(o=>{engine=o.instance.exports;notifyTransport(desktop.active?'Detenido · motor Nativo Rust + WASM listo':'Detenido · motor WASM listo');})
  .catch(()=>status('No cargó el motor WASM. Abre la app desde localhost o HTTPS.',true));
 
 function fmtClockTime(ts){
@@ -67,12 +69,13 @@ const midiReserveMs=180;
 let queuedUntil=0;
 const transport=createTransport({
  clockMs:b=>engine?engine.clock_ms(b):defaultClockMs(b),
- onMidiStart(t){queuedUntil=t;for(const p of outputs)p.send([0xfa],t);},
- onMidiTick(t){queuedUntil=t;for(const p of outputs)p.send([0xf8],t);},
+ onMidiStart(t){queuedUntil=t;if(!desktop.active)for(const p of outputs)p.send([0xfa],t);},
+ onMidiTick(t){queuedUntil=t;if(!desktop.active)for(const p of outputs)p.send([0xf8],t);},
  onMidiStop(reason){
   const now=mono.now();
-  const drainMs=Math.max(transport.lookaheadMs,queuedUntil-now);
-  sendMidiStop(outputs,now,drainMs);
+  const drainMs=desktop.active?0:Math.max(transport.lookaheadMs,queuedUntil-now);
+  if(desktop.active)void desktop.stopNativeClock();
+  else sendMidiStop(outputs,now,drainMs);
   transport.setLookahead(70);
   outputs=[];$('stop').disabled=true;notifyTransport(reason);ports();
   // Respeta también los pulsos ya encolados antes de reducir la ventana adaptable.
@@ -128,6 +131,7 @@ function applyTempo(){
  if(!Number.isFinite(v)||v<30||v>300){$('bpm').value=project.bpm;return;}
  if(v!==project.bpm){
   const now=mono.now();project.bpm=v;transport.setBpm(v,now);
+  if(desktop.active&&transport.midiClock)void desktop.setNativeClockBpm(v);
   if(take&&!take.done){
    if(now<take.zero)take.tempos=[{ms:0,bpm:v}];
    else take.tempos.push({ms:Math.max(0,now-take.zero),bpm:v});
@@ -161,23 +165,30 @@ ui('start',async()=>{
  $('start').disabled=true;
  try{
   await Promise.all(outputs.map(p=>p.open()));
-  if(document.hidden)throw Error('Mantén abierta la pestaña.');
+  if(document.hidden&&!desktop.active)throw Error('Mantén abierta la pestaña.');
   applyTempo();
+  if(desktop.active)await desktop.startNativeClock({bpm:project.bpm,outputIds:outputs.map(p=>p.id)});
   transport.setLookahead(Math.max(midiReserveMs,transport.lookaheadMs));
   lastClockStartMs=mono.now();
-  transport.start({now:lastClockStartMs,initialBpm:project.bpm,sendMidiClock:true,countIn:0,leadMs:20});
+  transport.start({now:lastClockStartMs,initialBpm:project.bpm,sendMidiClock:true,countIn:0,leadMs:desktop.active?0:20});
   ensureTransportLoop();$('stop').disabled=false;ports();
   const names=outputs.map(p=>(p.name||p.id).trim()).join(', ');
-  notifyTransport(`Enviando clock · ${project.bpm} BPM → ${names}`);
+  notifyTransport(`Enviando clock${desktop.active?' nativo':''} · ${project.bpm} BPM → ${names}`);
   status(`Clock MIDI iniciado (${project.bpm} BPM) hacia: ${names}`);
   transport.advance(mono.now());
  }catch(e){
-  sendMidiStop(outputs,mono.now(),transport.lookaheadMs);
+  if(desktop.active)void desktop.stopNativeClock();
+  else sendMidiStop(outputs,mono.now(),transport.lookaheadMs);
   outputs=[];$('start').disabled=false;status(e.message,true);
  }
 });
 ui('stop',()=>stopClock());
 ui('panic',async()=>{
+ if(desktop.active){
+  try{await desktop.sendNativePanic();status('Pánico MIDI nativo enviado (All Notes Off / All Sound Off en 16 canales).');}
+  catch(e){status('Pánico MIDI: '+e.message,true);}
+  return;
+ }
  if(!access){status('No hay salidas MIDI conectadas.',true);return;}
  const outs=[...access.outputs.values()].filter(p=>p.state==='connected');
  if(!outs.length){status('No se detectan salidas MIDI para enviar Pánico.',true);return;}
@@ -186,9 +197,9 @@ ui('panic',async()=>{
  for(const p of outs){try{await p.open();for(const m of msgs)p.send(m);}catch{failed++;}}
  status(failed?`Pánico MIDI: ${failed} salida(s) no respondieron.`:'Pánico MIDI enviado (All Notes Off / All Sound Off en 16 canales).',!!failed);
 });
-document.addEventListener('visibilitychange',()=>{if(document.hidden)stopClock('Clock detenido: la pestaña quedó en segundo plano.');});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&!desktop.active)stopClock('Clock detenido: la pestaña quedó en segundo plano.');});
 // Cerrar/recargar la pestaña con el clock activo dejaba al hardware corriendo sin 0xFC: envía Stop siempre.
-window.addEventListener('pagehide',()=>{if(transport.midiClock){const outs=outputs;outputs=[];sendMidiStop(outs,mono.now(),Math.max(transport.lookaheadMs,queuedUntil-mono.now()));transport.stop('Detenido');}});
+window.addEventListener('pagehide',()=>{if(transport.midiClock){const outs=outputs;outputs=[];sendMidiStop(outs,mono.now(),Math.max(transport.lookaheadMs,queuedUntil-mono.now()));if(desktop.active)void desktop.stopNativeClock();transport.stop('Detenido');}});
 
 // ---- Dispositivos MIDI y Audio ----
 const arrangement=$('arrangement'),viewport=document.querySelector('.viewport'),player=$('player');
@@ -347,6 +358,11 @@ $('input').onchange=()=>{
 
 async function detectMidi(){
  try{
+  if(desktop.active){
+   access??=await desktop.requestMIDIAccess();
+   access.onstatechange=ports;ports();status('Motor MIDI nativo (Rust midir) conectado.');
+   return;
+  }
   if(!navigator.requestMIDIAccess)throw Error('Web MIDI no está disponible aquí. Prueba Chrome o Chromium de escritorio en HTTPS o localhost.');
   access??=await navigator.requestMIDIAccess({sysex:false});
   access.onstatechange=ports;ports();status('MIDI conectado al navegador.');
@@ -358,8 +374,12 @@ const captures=new Map(),opening=new Map();let audioDevices=[];
 const capKey=id=>id||'';
 
 async function refreshAudioDevices(){
- if(!navigator.mediaDevices?.enumerateDevices)return;
- audioDevices=(await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind==='audioinput').map((d,i)=>({id:d.deviceId,name:d.label||'Entrada '+(i+1)}));
+ if(desktop.active){
+  audioDevices=(await desktop.listAudioInputs()).map((d,i)=>({id:d.id,name:d.name||'Entrada nativa '+(i+1)}));
+ }else{
+  if(!navigator.mediaDevices?.enumerateDevices)return;
+  audioDevices=(await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind==='audioinput').map((d,i)=>({id:d.deviceId,name:d.label||'Entrada '+(i+1)}));
+ }
  setMenu($('device'),audioDevices,null);
  const k0=project.instruments[0]?.audioDeviceId;
  if(k0&&[...$('device').options].some(o=>o.value===k0))$('device').value=k0;
@@ -377,7 +397,7 @@ function onCapture(cap,data){
  }
  if(!take||data.id!==take.zero)return;
  if(data.left){
-  if(cap.node?.port){
+  if(!desktop.active&&cap.node?.port){
    const supply=data.channels===2?[new ArrayBuffer(2048*4),new ArrayBuffer(2048*4)]:[new ArrayBuffer(2048*4)];
    cap.node.port.postMessage({cmd:'supply',buffers:supply},supply);
   }
@@ -391,6 +411,18 @@ async function ensureCapture(id){
  if(captures.has(key))return captures.get(key);
  if(opening.has(key))return opening.get(key);
  const p=(async()=>{
+  if(desktop.active){
+   let capRef=null;
+   const cap=await desktop.openAudioCapture(id,data=>{if(capRef)onCapture(capRef,data);},{
+    onEnded(msg){
+     status('Se perdió la entrada de audio nativa: '+msg,true);
+     captures.delete(key);if(audio===capRef)audio=null;if(take&&!take.done)end();
+    }
+   });
+   capRef=cap;
+   captures.set(key,cap);
+   return cap;
+  }
   if(!navigator.mediaDevices?.getUserMedia)throw Error('La captura de audio requiere HTTPS o localhost.');
   const stream=await navigator.mediaDevices.getUserMedia({
    audio:{...(id?{deviceId:{exact:id}}:{}),echoCancellation:false,autoGainControl:false,noiseSuppression:false,channelCount:{ideal:2}},video:false
@@ -498,7 +530,7 @@ function activateRecordingTake(startZeroMs=mono.now()){
   recording.journal=await createLiveJournal(header,{onError:onStorageFailure,holdsRecordingLock:true});
  });
  startLiveAutosaveLoop(recording);
- take.limit=setTimeout(end,300000);
+ take.limit=setTimeout(end,desktop.maxTakeMs);
  renderInstruments();drawNeeded=true;
 }
 
@@ -583,9 +615,16 @@ function finish(){
 
 // ---- Exportación y Persistencia ----
 function download(data,type,ext,suffix=''){
+ const fileName='interzone-'+(suffix?suffix+'-':'')+new Date().toISOString().replace(/[:.]/g,'-')+'.'+ext;
+ if(desktop.active){
+  void desktop.exportNativeFile({data,defaultName:fileName,ext}).then(res=>{
+   if(res?.path)status('Archivo guardado en disco: '+res.path);
+  }).catch(err=>status('No se pudo guardar archivo en disco: '+(err?.message||err),true));
+  return;
+ }
  const href=URL.createObjectURL(new Blob([data],{type}));
  const a=document.createElement('a');
- a.href=href;a.download='interzone-'+(suffix?suffix+'-':'')+new Date().toISOString().replace(/[:.]/g,'-')+'.'+ext;
+ a.href=href;a.download=fileName;
  a.click();setTimeout(()=>URL.revokeObjectURL(href),15000);
 }
 // Render offline: la mezcla se calcula en un Worker (Reaper/Ableton no bloquean la interfaz al renderizar).
@@ -678,8 +717,11 @@ function scheduleAutosave(immediate=false,{releaseLock=false}={}){
    });
    queueStorage(async()=>{
     try{
-     const res=await saveAutosave(buf,{onError:onStorageFailure,holdsRecordingLock:holds});
-     if(res.ok&&!take&&!project.saved?.demo)$('session-mode').textContent=`Autoguardado local · ${fmtClockTime(res.savedAt)}`;
+     const res=desktop.active
+      ?await desktop.saveNativeAutosave(buf)
+      :await saveAutosave(buf,{onError:onStorageFailure,holdsRecordingLock:holds});
+     if(!res.ok&&res.message)onStorageFailure(res.message);
+     if(res.ok&&!take&&!project.saved?.demo)$('session-mode').textContent=`Autoguardado ${desktop.active?'en disco':'local'} · ${fmtClockTime(res.savedAt)}`;
     }finally{
      if(releaseLock)releaseRecordingLock();
     }
@@ -1252,7 +1294,9 @@ requestAnimationFrame(render);
   status('Se recuperó automáticamente una grabación en curso tras un cierre inesperado.');
   scheduleAutosave(true);
  }else{
-  const draftSaved=await loadAutosave({onError:onStorageFailure});
+  const draftSaved=desktop.active
+   ?await desktop.loadNativeAutosave().catch(err=>{onStorageFailure('Error al leer sesión en disco: '+(err?.message||err));return null;})
+   :await loadAutosave({onError:onStorageFailure});
   if(draftSaved?.buffer){
    try{
     const restored=parseSession(draftSaved.buffer);
