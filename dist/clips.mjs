@@ -181,26 +181,63 @@ export function exportTempos(tempos,durationMs){
  const t=tempos.filter((x,i)=>i===0||x.ms<=durationMs);return t.length?t:[{ms:0,bpm:120}];
 }
 
-// ---------- Audio (con compensación opcional de latencia) ----------
-export function audioChunks(take,clip,map,latencyMs=0){
- const rate=take.rate,total=take.chunks.reduce((n,c)=>n+c.left.length,0);
- const lat=Number.isFinite(latencyMs)?latencyMs:(Number.isFinite(take.latencyMs)?take.latencyMs:0);
- // Si lat > 0, el hardware llegó tarde: adelantamos el inicio de lectura en lat ms.
- // Si lat < 0, añadimos silencio inicial extra de -lat ms.
- const effSrcStart=Math.max(0,clip.srcStart+Math.max(0,lat));
- const effSrcEnd=Math.min(take.duration,clip.srcEnd+Math.max(0,lat));
- const extraLeadMs=Math.max(0,-lat);
- const lo=effSrcStart<=0?0:Math.min(total,Math.round(effSrcStart*rate/1000));
- const hi=effSrcEnd>=take.duration&&lat===0?total:Math.min(total,Math.round(effSrcEnd*rate/1000));
- const lead=Math.round((clipStartMs(clip,map)+extraLeadMs)*rate/1000),out=[];
- if(lead>0)out.push({left:new Float32Array(lead),right:new Float32Array(lead)});
- let pos=0;
- for(const c of take.chunks){
-  const n=c.left.length,a=Math.max(lo,pos)-pos,b=Math.min(hi,pos+n)-pos;
-  if(b>a)out.push({left:c.left.subarray(a,b),right:(c.right||c.left).subarray(a,b)});
-  pos+=n;
+// ---------- Audio (con compensación opcional de latencia y fade anti-clic por clip) ----------
+function fadeBodyChunks(chunks,bodyFrames,fadeFrames){
+ if(fadeFrames<=0||bodyFrames<=1)return chunks;
+ const fadeOutStart=bodyFrames-fadeFrames,out=[];
+ let offset=0;
+ for(const c of chunks){
+  const len=c.left.length,mono=!c.right||c.right===c.left;
+  const cuts=[0],c1=fadeFrames-offset,c2=fadeOutStart-offset;
+  if(c1>0&&c1<len)cuts.push(c1);
+  if(c2>0&&c2<len&&c2!==c1)cuts.push(c2);
+  cuts.push(len);
+  for(let k=0;k<cuts.length-1;k++){
+   const a=cuts[k],b=cuts[k+1],gStart=offset+a;
+   if(gStart>=fadeFrames&&gStart<fadeOutStart){
+    const lSub=a===0&&b===len?c.left:c.left.subarray(a,b);
+    const rSub=mono?lSub:(a===0&&b===len?c.right:c.right.subarray(a,b));
+    out.push({left:lSub,right:rSub});
+   }else{
+    const segLen=b-a,lCopy=new Float32Array(segLen),rCopy=mono?lCopy:new Float32Array(segLen);
+    for(let i=0;i<segLen;i++){
+     const idx=gStart+i,g=idx<fadeFrames?idx/fadeFrames:(bodyFrames-1-idx)/fadeFrames;
+     const lv=c.left[a+i];lCopy[i]=(Number.isFinite(lv)?lv:0)*g;
+     if(!mono){const rv=c.right[a+i];rCopy[i]=(Number.isFinite(rv)?rv:0)*g;}
+    }
+    out.push({left:lCopy,right:rCopy});
+   }
+  }
+  offset+=len;
  }
  return out;
+}
+
+export function audioChunks(take,clip,map,latencyMs=0,fadeMs=0){
+ const rate=take.rate,total=take.chunks.reduce((n,c)=>n+c.left.length,0);
+ const lat=Number.isFinite(latencyMs)?latencyMs:(Number.isFinite(take.latencyMs)?take.latencyMs:0);
+ // Si lat > 0, el hardware llegó tarde: adelantamos el inicio de lectura en lat ms sin truncar muestras disponibles.
+ // Si lat < 0, añadimos silencio inicial extra de -lat ms.
+ const maxSrcMs=Math.max(take.duration||0,rate>0?total*1000/rate:0);
+ const effSrcStart=Math.max(0,clip.srcStart+Math.max(0,lat));
+ const effSrcEnd=Math.min(maxSrcMs,clip.srcEnd+Math.max(0,lat));
+ const extraLeadMs=Math.max(0,-lat);
+ const lo=effSrcStart<=0?0:Math.min(total,Math.round(effSrcStart*rate/1000));
+ const hi=effSrcEnd>=maxSrcMs&&lat===0?total:Math.min(total,Math.round(effSrcEnd*rate/1000));
+ const lead=Math.round((clipStartMs(clip,map)+extraLeadMs)*rate/1000),body=[];
+ let pos=0,bodyFrames=0;
+ for(const c of take.chunks){
+  const n=c.left.length,a=Math.max(lo,pos)-pos,b=Math.min(hi,pos+n)-pos;
+  if(b>a){
+   body.push({left:c.left.subarray(a,b),right:(c.right||c.left).subarray(a,b)});
+   bodyFrames+=b-a;
+  }
+  pos+=n;
+ }
+ const fadeFrames=fadeMs>0&&rate>0?Math.min(Math.floor(rate*fadeMs/1000),Math.floor((bodyFrames-1)/2)):0;
+ const active=fadeFrames>0?fadeBodyChunks(body,bodyFrames,fadeFrames):body;
+ if(lead<=0)return active;
+ return [{left:new Float32Array(lead),right:new Float32Array(lead)},...active];
 }
 
 // Resuelve metadatos de mezclador por instId permanente; si se pasa una lista activa de instrumentos
@@ -229,7 +266,7 @@ function isMetaAudible(meta,anySolo){
  return !meta?.mute;
 }
 
-export function mixAudioClips(take,audioClips,map,mixer=null){
+export function mixAudioClips(take,audioClips,map,mixer=null,fadeMs=0){
  const entries=[];
  const metas=audioClips.map(c=>resolveClipMeta(c,take,mixer));
  const anySolo=metas.some(m=>!m?.deleted&&m?.solo);
@@ -241,7 +278,7 @@ export function mixAudioClips(take,audioClips,map,mixer=null){
   const vol=Number.isFinite(meta?.volume)?meta.volume:1;
   if(vol<=0)continue;
   const lat=Number.isFinite(meta?.latencyMs)?meta.latencyMs:(Number.isFinite(src.latencyMs)?src.latencyMs:0);
-  entries.push({chunks:audioChunks(src,c,map,lat),rate:src.rate,channels:src.channels||1,vol});
+  entries.push({chunks:audioChunks(src,c,map,lat,fadeMs),rate:src.rate,channels:src.channels||1,vol});
  }
  if(!entries.length)return null;
  if(entries.length===1&&entries[0].vol===1){
@@ -264,14 +301,24 @@ export function mixAudioClips(take,audioClips,map,mixer=null){
    for(const c of e.chunks){
     const rSrc=c.right||c.left;
     for(let i=0;i<c.left.length;i++){
-     left[pos+i]+=c.left[i]*e.vol;
-     right[pos+i]+=rSrc[i]*e.vol;
+     const lv=c.left[i],rv=rSrc[i];
+     if(Number.isFinite(lv))left[pos+i]+=lv*e.vol;
+     if(Number.isFinite(rv))right[pos+i]+=rv*e.vol;
     }
     pos+=c.left.length;
    }
   }else{
    const flatL=new Float32Array(e.frames),flatR=new Float32Array(e.frames);
-   let p=0;for(const c of e.chunks){flatL.set(c.left,p);flatR.set(c.right||c.left,p);p+=c.left.length;}
+   let p=0;
+   for(const c of e.chunks){
+    const rSrc=c.right||c.left;
+    for(let i=0;i<c.left.length;i++){
+     const lv=c.left[i],rv=rSrc[i];
+     flatL[p+i]=Number.isFinite(lv)?lv:0;
+     flatR[p+i]=Number.isFinite(rv)?rv:0;
+    }
+    p+=c.left.length;
+   }
    for(let i=0;i<e.outFrames;i++){
     const srcPos=Math.min(e.frames-1,i/e.ratio),i0=Math.floor(srcPos),i1=Math.min(e.frames-1,i0+1),f=srcPos-i0;
     left[i]+=(flatL[i0]*(1-f)+flatL[i1]*f)*e.vol;
@@ -283,7 +330,7 @@ export function mixAudioClips(take,audioClips,map,mixer=null){
 }
 
 // Exporta el stem individual de un instrumento por instId permanente (o por índice visual sobre la lista de instrumentos).
-export function exportTrackStem(take,clips,targetKey=0,instruments=null){
+export function exportTrackStem(take,clips,targetKey=0,instruments=null,{fadeMs=0}={}){
  const map=tempoMap(take.tempos),r={};
  let instId=null,fallbackIdx=0;
  if(typeof targetKey==='string'){
@@ -301,7 +348,7 @@ export function exportTrackStem(take,clips,targetKey=0,instruments=null){
  const lat=Number.isFinite(instObj?.latencyMs)?instObj.latencyMs:(Number.isFinite(src.latencyMs)?src.latencyMs:0);
  const a=findClipForInstrument(clips,'audio',effInstId,fallbackIdx);
  const m=findClipForInstrument(clips,'midi',effInstId,fallbackIdx);
- if(a&&src.chunks?.length&&src.rate)r.audio={chunks:audioChunks(src,a,map,lat),rate:src.rate,channels:src.channels||1};
+ if(a&&src.chunks?.length&&src.rate)r.audio={chunks:audioChunks(src,a,map,lat,fadeMs),rate:src.rate,channels:src.channels||1};
  if(m&&src.events?.length){
   const end=clipEndMs(m,map);
   r.midi={events:midiEvents(src,m,map),tempos:exportTempos(take.tempos,end),duration:end};
@@ -309,12 +356,12 @@ export function exportTrackStem(take,clips,targetKey=0,instruments=null){
  return r;
 }
 
-export function arrangedExport(take,clips,mixer=null){
+export function arrangedExport(take,clips,mixer=null,{fadeMs=0}={}){
  const map=tempoMap(take.tempos),r={};
  const audioList=clips.filter(c=>c.kind==='audio');
  const midiList=clips.filter(c=>c.kind==='midi');
  if(audioList.length){
-  const mixed=mixAudioClips(take,audioList,map,mixer);
+  const mixed=mixAudioClips(take,audioList,map,mixer,fadeMs);
   if(mixed)r.audio=mixed;
  }
  if(midiList.length){

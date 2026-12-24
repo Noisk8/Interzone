@@ -10,6 +10,66 @@ const SNAPSHOT_STORE = 'autosave';
 const JOURNAL_STORE = 'live_journal';
 const SNAPSHOT_KEY = 'current-session';
 const HEADER_KEY = '0000-header';
+const RECORDING_LOCK_NAME = 'interzone-active-recording';
+const defaultLocks = typeof navigator !== 'undefined' && navigator.locks ? navigator.locks : null;
+
+export function createMemoryLockManager() {
+  const held = new Set();
+  return {
+    async request(name, opts, cb) {
+      await Promise.resolve();
+      const callback = typeof opts === 'function' ? opts : cb;
+      const options = typeof opts === 'object' && opts ? opts : {};
+      if (held.has(name)) {
+        if (options.ifAvailable) return callback(null);
+        throw new Error(`Lock ocupado: ${name}`);
+      }
+      held.add(name);
+      try {
+        return await callback({ name });
+      } finally {
+        held.delete(name);
+      }
+    },
+    async query() {
+      return { held: [...held].map((name) => ({ name })), pending: [] };
+    },
+  };
+}
+
+export async function hasActiveRecordingLock({ locks = defaultLocks } = {}) {
+  if (!locks?.query) return false;
+  try {
+    const state = await locks.query();
+    return Array.isArray(state?.held) && state.held.some((l) => l?.name === RECORDING_LOCK_NAME);
+  } catch (err) {
+    return Boolean(err && false);
+  }
+}
+
+export function acquireRecordingLock({ locks = defaultLocks } = {}) {
+  if (!locks?.request) return Promise.resolve({ ok: true, release() {} });
+  return new Promise((resolve) => {
+    let released = false;
+    let releaseFn = () => { released = true; };
+    locks.request(RECORDING_LOCK_NAME, { ifAvailable: true }, (lock) => {
+      if (!lock) {
+        resolve({
+          ok: false,
+          message: 'Ya hay una grabación activa en otra pestaña de INTERZONE. Detén esa toma antes de grabar aquí.',
+        });
+        return;
+      }
+      return new Promise((holdDone) => {
+        releaseFn = () => {
+          if (!released) { released = true; holdDone(); }
+        };
+        if (released) holdDone();
+        resolve({ ok: true, release: releaseFn });
+      });
+    }).catch(() => resolve({ ok: true, release() {} }));
+  });
+}
 
 // Backend en memoria para pruebas deterministas (con simulación opcional de cuota máxima en bytes).
 export function createMemoryAutosaveBackend({ quotaBytes = Infinity } = {}) {
@@ -22,10 +82,19 @@ export function createMemoryAutosaveBackend({ quotaBytes = Infinity } = {}) {
     if (val.buffer instanceof ArrayBuffer) return val.buffer.byteLength + 64;
     if (val.tracks) {
       let b = 128;
+      const seen = new Set();
+      const addBuf = (arr) => {
+        if (arr?.buffer && !seen.has(arr.buffer)) {
+          seen.add(arr.buffer);
+          b += arr.byteLength;
+        }
+      };
+      for (const buf of val.pcmPool || []) addBuf(buf);
       for (const t of val.tracks) {
-        b += (t.events?.length || 0) * 24;
+        b += (t.events?.length || 0) * 24 + (t.chunks?.length || 0) * 16;
         for (const c of t.chunks || []) {
-          b += (c.left?.byteLength || 0) + (c.right && c.right !== c.left ? c.right.byteLength : 0);
+          addBuf(c.left);
+          addBuf(c.right);
         }
       }
       return b;
@@ -177,10 +246,18 @@ async function replaceJournal(backend, store, key, value) {
   if (store !== JOURNAL_STORE) await backend.clear(JOURNAL_STORE);
 }
 
-export async function saveAutosave(buffer, { backend = defaultBackend, onError = null } = {}) {
+export async function saveAutosave(
+  buffer,
+  { backend = defaultBackend, onError = null, locks = defaultLocks, holdsRecordingLock = false } = {}
+) {
   if (!backend) {
     onError?.('Almacenamiento local no disponible. Exporta tu sesión .zone.');
     return { ok: false, unavailable: true };
+  }
+  if (!holdsRecordingLock && await hasActiveRecordingLock({ locks })) {
+    const message = 'Otra pestaña está grabando en vivo: autoguardado en pausa para proteger su diario.';
+    onError?.(message);
+    return { ok: false, locked: true, message };
   }
   try {
     const savedAt = Date.now();
@@ -193,11 +270,12 @@ export async function saveAutosave(buffer, { backend = defaultBackend, onError =
   }
 }
 
-export async function loadAutosave({ backend = defaultBackend } = {}) {
+export async function loadAutosave({ backend = defaultBackend, onError = null } = {}) {
   if (!backend) return null;
   try {
     return await backend.get(SNAPSHOT_STORE, SNAPSHOT_KEY);
-  } catch {
+  } catch (err) {
+    onError?.(formatStorageError(err), err);
     return null;
   }
 }
@@ -216,7 +294,7 @@ export async function clearAutosave({ backend = defaultBackend } = {}) {
 // Diario incremental durante grabación activa: escribe únicamente deltas nuevos sin bloquear ni re-serializar todo.
 export async function createLiveJournal(
   { bpm = 120, latencyMs = 0, instruments = [], tempos = [{ ms: 0, bpm: 120 }] } = {},
-  { backend = defaultBackend, onError = null } = {}
+  { backend = defaultBackend, onError = null, locks = defaultLocks, holdsRecordingLock = false } = {}
 ) {
   const eventCursors = new Map();
   const chunkCursors = new Map();
@@ -230,6 +308,9 @@ export async function createLiveJournal(
   let ready = false;
   async function initialize() {
     if (!backend) throw new Error('Almacenamiento local no disponible.');
+    if (!holdsRecordingLock && await hasActiveRecordingLock({ locks })) {
+      throw new Error('Ya hay una grabación activa en otra pestaña de INTERZONE.');
+    }
     await replaceJournal(backend, JOURNAL_STORE, HEADER_KEY, header);
     ready = true;
   }
@@ -246,6 +327,17 @@ export async function createLiveJournal(
       if (!ready) await initialize();
       const trackDeltas = [];
       const pending = [];
+      const pcmPool = [];
+      const poolMap = new Map();
+      const internBuffer = (arr) => {
+        if (!arr) return -1;
+        let idx = poolMap.get(arr);
+        if (idx !== undefined) return idx;
+        idx = pcmPool.length;
+        pcmPool.push(Float32Array.from(arr));
+        poolMap.set(arr, idx);
+        return idx;
+      };
       for (const tr of take.tracks || []) {
         const key = tr.instId || String(tr.index || 0);
         const eCur = eventCursors.get(key) || 0;
@@ -253,11 +345,12 @@ export async function createLiveJournal(
         const newEvents = tr.events.slice(eCur);
         const rawChunks = tr.chunks.slice(cCur);
         if (!newEvents.length && !rawChunks.length) continue;
-        const clonedChunks = rawChunks.map((c) => ({
-          left: Float32Array.from(c.left),
-          right: c.channels === 2 && c.right ? Float32Array.from(c.right) : null,
-          channels: c.channels === 2 ? 2 : 1,
-        }));
+        const clonedChunks = rawChunks.map((c) => {
+          const ch = c.channels === 2 ? 2 : 1;
+          const leftRef = internBuffer(c.left);
+          const rightRef = ch === 2 && c.right ? internBuffer(c.right) : leftRef;
+          return { leftRef, rightRef, channels: ch };
+        });
         trackDeltas.push({
           instId: tr.instId,
           rate: tr.rate || take.rate || 48000,
@@ -273,6 +366,7 @@ export async function createLiveJournal(
         savedAt,
         elapsedMs: Math.max(20, elapsedMs || 0),
         tempos: (take.tempos || []).slice(),
+        ...(pcmPool.length ? { pcmPool } : {}),
         tracks: trackDeltas,
       });
       // Solo confirmar el prefijo copiado: la captura sigue creciendo durante el await.
@@ -300,7 +394,7 @@ export async function createLiveJournal(
 }
 
 // Reconstruye una grabación interrumpida si el navegador se cerró a mitad de una toma.
-export async function recoverInterruptedTake({ backend = defaultBackend } = {}) {
+export async function recoverInterruptedTake({ backend = defaultBackend, onError = null } = {}) {
   if (!backend) return null;
   try {
     const entries = await backend.getAllEntries(JOURNAL_STORE);
@@ -323,6 +417,7 @@ export async function recoverInterruptedTake({ backend = defaultBackend } = {}) 
       if (d.elapsedMs > duration) duration = d.elapsedMs;
       if (d.savedAt > savedAt) savedAt = d.savedAt;
       if (Array.isArray(d.tempos) && d.tempos.length) tempos = d.tempos;
+      const pool = Array.isArray(d.pcmPool) ? d.pcmPool.map((b) => new Float32Array(b)) : null;
       for (const td of d.tracks || []) {
         const tr = byId.get(td.instId);
         if (!tr) continue;
@@ -334,9 +429,16 @@ export async function recoverInterruptedTake({ backend = defaultBackend } = {}) 
           if (ev.ms > duration) duration = ev.ms + 20;
         }
         for (const ch of td.chunks || []) {
-          const left = new Float32Array(ch.left);
-          const right = ch.channels === 2 && ch.right ? new Float32Array(ch.right) : left;
-          tr.chunks.push({ left, right, channels: ch.channels || 1 });
+          const isStereo = ch.channels === 2;
+          const left = pool && Number.isInteger(ch.leftRef) && pool[ch.leftRef]
+            ? pool[ch.leftRef]
+            : new Float32Array(ch.left);
+          const right = isStereo
+            ? (pool && Number.isInteger(ch.rightRef) && pool[ch.rightRef]
+              ? pool[ch.rightRef]
+              : (ch.right ? new Float32Array(ch.right) : left))
+            : left;
+          tr.chunks.push({ left, right, channels: isStereo ? 2 : 1 });
           totalData++;
         }
       }
@@ -375,7 +477,8 @@ export async function recoverInterruptedTake({ backend = defaultBackend } = {}) 
       take,
       clips: makeClips(take),
     };
-  } catch {
+  } catch (err) {
+    onError?.(formatStorageError(err), err);
     return null;
   }
 }

@@ -245,6 +245,13 @@ export function routeAudioChunk(tracks, deviceKey, chunk, onChunk = null) {
   return count;
 }
 
+// Calcula frames exactos de espera hasta el instante musical zeroMs sin descartar latencyMs de forma destructiva.
+export function captureDelayFrames(startZeroMs, nowMs, sampleRate) {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return 0;
+  const waitMs = Math.max(0, (Number.isFinite(startZeroMs) ? startZeroMs : 0) - (Number.isFinite(nowMs) ? nowMs : 0));
+  return Math.round((waitMs * sampleRate) / 1000);
+}
+
 export function panicMessages() {
   const msgs = [];
   for (let ch = 0; ch < 16; ch++) {

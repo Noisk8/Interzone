@@ -352,7 +352,8 @@ test('Sesión .zone: validación estricta rechaza clips nulos y conserva sesione
 });
 import {createProject} from './dist/project.mjs';
 import {
- createMemoryAutosaveBackend,saveAutosave,createLiveJournal,recoverInterruptedTake
+ createMemoryAutosaveBackend,createMemoryLockManager,acquireRecordingLock,
+ saveAutosave,loadAutosave,createLiveJournal,recoverInterruptedTake
 } from './dist/autosave.mjs';
 
 test('Regresión 1 y 2: eliminar el primer instrumento o reordenar nunca mezcla ni intercambia grabaciones',()=>{
@@ -855,4 +856,409 @@ test('Clock: una pausa que agota la reserva detiene el transporte sin reenviar p
  assert.equal(transport.advance(400),false);
  assert.equal(transport.active,false);
  assert.equal(ticks.length,queued);
+});
+
+// =====================================================================
+// Fase 1 (P0): Latencia no destructiva 1x, deduplicación PCM y Count-In sobre MIDI Clock activo
+// =====================================================================
+import {captureDelayFrames} from './dist/instruments.mjs';
+
+test('P0-1: la compensación de latencia se aplica una sola vez y de forma no destructiva',()=>{
+ // captureDelayFrames solo alinea al instante musical zeroMs (nunca descarta latencyMs en el AudioWorklet)
+ assert.equal(captureDelayFrames(1050,1000,48000),2400);
+ assert.equal(captureDelayFrames(990,1000,48000),0);
+ const app=readFileSync(new URL('./dist/app.mjs',import.meta.url),'utf8');
+ assert.match(app,/captureDelayFrames\(startZeroMs,\s*mono\.now\(\),\s*c\.ctx\.sampleRate\)/);
+
+ // Señal con ataque en t = 30 ms (muestra 30 a 1000 Hz): con latencyMs = +30 ms queda alineada en muestra 0 (1x, no 60 ms)
+ const rate=1000;
+ const pcm=new Float32Array(200);
+ pcm[0]=0.25;  // ataque temprano que debe recuperarse si el usuario vuelve latencyMs a 0
+ pcm[30]=0.9;  // transitorio retrasado 30 ms por latencia de hardware
+ pcm[60]=-0.5;
+ let insts=addInstrument([],{id:'lat-1',latencyMs:30});
+ const takeObj={
+  done:true,duration:170,rate,channels:1,tempos:[{ms:0,bpm:120}],
+  tracks:[{instId:'lat-1',rate,channels:1,latencyMs:30,chunks:[{left:pcm,right:pcm,channels:1}],events:[]}],
+  chunks:[{left:pcm,right:pcm,channels:1}],events:[]
+ };
+ const clips=makeClips(takeObj);
+ const shifted=arrangedExport(takeObj,clips,insts).audio;
+ const flatPlus=shifted.chunks.flatMap(c=>[...c.left]);
+ near(flatPlus[0],0.9);
+ assert.equal(flatPlus.length,170,'conserva la cola disponible en el buffer sin truncarla a 140 muestras');
+
+ // Al cambiar latencyMs a 0 después de grabar, las primeras 30 muestras siguen intactas (no destructivo)
+ insts=[{...insts[0],latencyMs:0}];
+ const unshifted=arrangedExport(takeObj,clips,insts).audio;
+ assert.equal(unshifted.chunks[0].left[0],0.25);
+
+ // Con latencyMs = -20 ms añade exactamente 20 muestras de silencio inicial
+ insts=[{...insts[0],latencyMs:-20}];
+ const delayed=arrangedExport(takeObj,clips,insts).audio;
+ const flatMinus=delayed.chunks.flatMap(c=>[...c.left]);
+ assert.ok(flatMinus.slice(0,20).every(v=>v===0));
+ assert.equal(flatMinus[20],0.25);
+ near(flatMinus[50],0.9);
+});
+
+test('P0-2: diario incremental y formato .zone deduplican PCM compartido entre pistas y restauran zero-copy',async()=>{
+ let insts=[];
+ // Pista 0 sin audio + 9 pistas compartiendo la misma interfaz estéreo (L+R, L y R)
+ insts=addInstrument(insts,{id:'m-only',name:'Master MIDI',portId:'p0',audioDeviceId:NO_AUDIO});
+ for(let i=1;i<10;i++){
+  const mode=i%3===0?'stereo':i%2===0?'left':'right';
+  insts=addInstrument(insts,{id:`s-${i}`,name:`Synth ${i}`,portId:`p${i}`,audioDeviceId:'shared-usb',audioChannel:mode});
+ }
+ const tracks=makeTracks(insts,()=>48000);
+ const frames=4800; // 100 ms estéreo = 38.400 bytes únicos (sin deduplicar en 9 pistas serían > 211.000 bytes)
+ const sharedL=Float32Array.from({length:frames},(_,i)=>Math.sin(i/20)*0.5);
+ const sharedR=Float32Array.from({length:frames},(_,i)=>Math.cos(i/20)*0.4);
+ assert.equal(routeAudioChunk(tracks,'shared-usb',{left:sharedL,right:sharedR,channels:2}),9);
+ routeMidiEvent(tracks,'p0',15,[0x90,60,100]);
+
+ // 1) Diario incremental cabe en presupuesto estricto de 70 KB (fallaría con QuotaExceeded si clonara 9 veces)
+ const backend=createMemoryAutosaveBackend({quotaBytes:70000});
+ const journal=await createLiveJournal({bpm:124,latencyMs:5,instruments:insts,tempos:[{ms:0,bpm:124}]},{backend});
+ const fRes=await journal.flush({tracks,tempos:[{ms:0,bpm:124}]},100);
+ assert.equal(fRes.ok,true,'el diario debe deduplicar buffers compartidos y caber en 70 KB');
+
+ const rec=await recoverInterruptedTake({backend});
+ assert.ok(rec);
+ assert.equal(rec.take.tracks.length,10);
+ assert.equal(rec.take.tracks[0].chunks.length,0);
+ near(rec.take.tracks[3].chunks[0].left[10],sharedL[10]);   // stereo L
+ near(rec.take.tracks[3].chunks[0].right[10],sharedR[10]);  // stereo R
+ near(rec.take.tracks[2].chunks[0].left[10],sharedL[10]);   // left
+ near(rec.take.tracks[1].chunks[0].left[10],sharedR[10]);   // right
+ assert.ok(estimateTakeBytes(rec.take)<50000,'la recuperación debe restaurar referencias zero-copy en RAM');
+
+ // 2) Serialización .zone deduplica bloques PCM compartidos (incluso cuando la pista 0 es NO_AUDIO) y restaura zero-copy
+ const fullTake={
+  done:true,duration:100,rate:48000,channels:2,tempos:[{ms:0,bpm:124}],
+  tracks,events:tracks[0].events,chunks:tracks[0].chunks
+ };
+ const zoneBuf=serializeSession({name:'ZeroCopy 10x',bpm:124,instruments:insts,take:fullTake,clips:makeClips(fullTake)});
+ assert.ok(zoneBuf.byteLength<85000,`tamaño .zone excesivo (${zoneBuf.byteLength} B): PCM compartido no fue deduplicado`);
+ const parsed=parseSession(zoneBuf);
+ assert.equal(parsed.take.tracks.length,10);
+ near(parsed.take.tracks[3].chunks[0].left[10],sharedL[10]);
+ near(parsed.take.tracks[3].chunks[0].right[10],sharedR[10]);
+ near(parsed.take.tracks[2].chunks[0].left[10],sharedL[10]);
+ near(parsed.take.tracks[1].chunks[0].left[10],sharedR[10]);
+ assert.ok(estimateTakeBytes(parsed.take)<85000,'parseSession debe reutilizar bloques pcmIndex repetidos en RAM');
+});
+
+test('P0-3: cuenta regresiva sobre MIDI Clock ya activo mantiene pulsos 0xF8 continuos sin re-enviar 0xFA',()=>{
+ const starts=[],stops=[],ticks=[],counts=[],beats=[];
+ let scheduledZero=null,doneZero=null;
+ const tr=createTransport({
+  lookaheadMs:70,maxDriftMs:5000,
+  onMidiStart:t=>starts.push(t),
+  onMidiStop:r=>stops.push(r),
+  onMidiTick:t=>ticks.push(t),
+  onCountIn:(n,tot,acc,t)=>counts.push({n,tot,acc,t}),
+  onBeat:(b,acc,t)=>beats.push({b,acc,t}),
+  onScheduleZero:z=>{scheduledZero=z;},
+  onCountInDone:z=>{doneZero=z;}
+ });
+
+ // Inicia MIDI Clock a 120 BPM (500 ms/negra, 2000 ms/compás)
+ let now=0;
+ tr.start({now,initialBpm:120,sendMidiClock:true,countIn:0,leadMs:0});
+ for(;now<=300;now+=12)tr.advance(now);
+ assert.equal(starts.length,1);
+
+ // A mitad del compás 1 (t=300 ms) el músico arma grabación con Cuenta 1c (4 negras)
+ assert.equal(tr.cueCountIn(4),true);
+ assert.equal(tr.inCountInAt(now),true);
+
+ // Avanza hasta completar el compás actual (2000 ms) + 1 compás de cuenta (2000..4000 ms) + grabación (4500 ms)
+ for(;now<=4500;now+=12)tr.advance(now);
+
+ assert.equal(starts.length,1,'jamás debe re-enviar 0xFA Start a equipos que ya están corriendo');
+ assert.equal(stops.length,0,'jamás debe enviar 0xFC Stop durante la cuenta regresiva');
+ assert.equal(counts.length,4,'debe emitir los 4 pulsos de cuenta regresiva');
+ assert.deepEqual(counts.map(c=>c.n),[1,2,3,4]);
+ near(counts[0].t,2000,1e-5); // entra cuantizado al inicio del compás 2
+ near(scheduledZero,4000,1e-5); // la toma inicia exactamente en el compás 3 (múltiplo de 96 ticks)
+ near(doneZero,4000,1e-5);
+ assert.equal(tr.inCountInAt(4100),false);
+
+ // Ningún beat de cuenta regresiva debe duplicar el clic de metrónomo en onBeat
+ for(const c of counts){
+  assert.ok(!beats.some(b=>Math.abs(b.t-c.t)<1e-3),'onBeat no debe duplicar el clic durante onCountIn');
+ }
+
+ // Los pulsos 0xF8 deben ser 100% continuos desde t=0 hasta t=4500 sin huecos ni duplicados
+ const step=60000/(120*24);
+ assert.ok(ticks.length>200);
+ for(let i=1;i<ticks.length;i++)near(ticks[i]-ticks[i-1],step,1e-6);
+
+ // Si se arma otra cuenta regresiva y se cancela antes de zeroMs, el clock sigue intacto y no dispara onScheduleZero
+ scheduledZero=null;doneZero=null;
+ assert.equal(tr.cueCountIn(4),true);
+ assert.equal(tr.cancelCountIn(),true);
+ assert.equal(tr.inCountInAt(now),false);
+ for(;now<=9000;now+=12)tr.advance(now);
+ assert.equal(scheduledZero,null);
+ assert.equal(doneZero,null);
+ assert.equal(starts.length,1);
+});
+
+// =====================================================================
+// Fase 2 (P1): Fades por clip, guarda numérica NaN/Inf, stems en Worker, errores de arranque y CI
+// =====================================================================
+test('P1-1: fade anti-clic se aplica en los bordes reales de cada clip desplazado sin mutar la toma fuente',()=>{
+ const rate=1000;
+ const srcPcm=new Float32Array(200).fill(0.8);
+ const takeObj={done:true,duration:200,rate,channels:1,tempos:[{ms:0,bpm:120}],chunks:[{left:srcPcm,right:srcPcm,channels:1}],events:[]};
+ // Mueve el clip a negra 1 (500 ms = 500 samples de silencio) y recorta inicio a 50 ms (quedan 150 samples activos)
+ const baseClip=makeClips(takeObj).find(c=>c.kind==='audio');
+ const edited=[{...moveClip(baseClip,1,true),srcStart:50,srcEnd:200}];
+ const r=renderMaster({take:takeObj,clips:edited,fadeMs:10});
+ const v=new DataView(r.buffer);
+ assert.equal(r.buffer.byteLength,44+(500+150)*2);
+ // Silencio previo intacto
+ assert.equal(v.getInt16(44,true),0);
+ assert.equal(v.getInt16(44+499*2,true),0);
+ // Justo en el sample 500 (donde entra el clip recortado) debe iniciar en 0 por el fade-in, jamás saltar de golpe a 0.8
+ assert.equal(v.getInt16(44+500*2,true),0,'el fade-in debe iniciar en el borde real del clip, no gastarse en el silencio previo');
+ const midRamp=v.getInt16(44+505*2,true);
+ assert.ok(midRamp>10000&&midRamp<16000,`rampa intermedia esperada ~13106, recibida ${midRamp}`);
+ assert.equal(v.getInt16(44+550*2,true),Math.floor(0.8*32767));
+ assert.equal(v.getInt16(44+649*2,true),0,'el final del clip debe cerrar con fade-out en 0');
+ // El buffer PCM fuente jamás se modifica
+ near(srcPcm[50],0.8);
+ near(srcPcm[199],0.8);
+});
+
+test('P1-2: sanitización numérica ante NaN/Infinity y preservación zero-copy mono en codec y mezcla',()=>{
+ const dirty=Float32Array.of(0.5,Number.NaN,Number.POSITIVE_INFINITY,-0.25,Number.NEGATIVE_INFINITY);
+ const monoChunk=[{left:dirty,right:dirty,channels:1}];
+ near(peakOf(monoChunk),0.5);
+ const norm=normalizePeak(monoChunk,-1);
+ assert.equal(norm[0].left,norm[0].right,'normalizePeak debe preservar referencia zero-copy cuando right === left');
+ near(norm[0].left[0],Math.pow(10,-1/20),1e-6);
+ assert.equal(norm[0].left[1],0,'NaN debe limpiarse a 0');
+ assert.equal(norm[0].left[2],0,'+Infinity debe limpiarse a 0');
+ assert.equal(norm[0].left[4],0,'-Infinity debe limpiarse a 0');
+
+ const wavBuf=wav(monoChunk,1000,1,0),wv=new DataView(wavBuf);
+ assert.equal(wv.getInt16(44+1*2,true),0);
+ assert.equal(wv.getInt16(44+2*2,true),0);
+
+ // En mezcla multipista, una muestra corrupta en una pista no debe contaminar con NaN a otra pista sana
+ let insts=addInstrument([],{id:'clean'});insts=addInstrument(insts,{id:'bad'});
+ const tracks=makeTracks(insts,()=>1000);
+ tracks[0].chunks=[{left:Float32Array.of(0.4,0.4),right:Float32Array.of(0.4,0.4),channels:1}];
+ tracks[1].chunks=[{left:Float32Array.of(Number.NaN,0.2),right:Float32Array.of(Number.NaN,0.2),channels:1}];
+ const mt={done:true,duration:2,rate:1000,channels:1,tempos:[{ms:0,bpm:120}],tracks,events:[],chunks:tracks[0].chunks};
+ const mixed=arrangedExport(mt,makeClips(mt),insts).audio;
+ near(mixed.chunks[0].left[0],0.4);
+ near(mixed.chunks[0].left[1],0.6);
+});
+
+test('P1-3: stems individuales se renderizan en el Worker offline con fade por clip y protección > 0 dBFS',()=>{
+ let insts=addInstrument([],{id:'st-a',name:'Bajo'});
+ insts=addInstrument(insts,{id:'st-b',name:'Lead'});
+ const tracks=makeTracks(insts,()=>1000);
+ const aPcm=new Float32Array(100).fill(0.3);
+ const bPcm=new Float32Array(100).fill(1.4); // supera 0 dBFS
+ tracks[0].chunks=[{left:aPcm,right:aPcm,channels:1}];
+ tracks[1].chunks=[{left:bPcm,right:bPcm,channels:1}];
+ const mt={done:true,duration:100,rate:1000,channels:1,tempos:[{ms:0,bpm:120}],tracks,events:[],chunks:tracks[0].chunks};
+ // Mueve solo el stem B a negra 1 (500 samples de silencio)
+ const clips=makeClips(mt).map(c=>c.instId==='st-b'&&c.kind==='audio'?moveClip(c,1,true):c);
+ const res=handleRenderMessage({id:21,job:{take:mt,clips,instruments:insts,stemInstId:'st-b',normalize:false,fadeMs:10}});
+ assert.equal(res.reply.ok,true);
+ assert.equal(res.transfer[0],res.reply.buffer);
+ near(res.reply.peak,1.4);
+ assert.equal(res.reply.normalized,true,'el stem sobre 0 dBFS debe normalizarse automáticamente');
+ const v=new DataView(res.reply.buffer);
+ assert.equal(res.reply.buffer.byteLength,44+(500+100)*2);
+ assert.equal(v.getInt16(44+500*2,true),0,'el stem desplazado recibe fade-in en su borde real');
+ assert.ok(v.getInt16(44+550*2,true)>28000&&v.getInt16(44+550*2,true)<30000);
+
+ const app=readFileSync(new URL('./dist/app.mjs',import.meta.url),'utf8');
+ assert.match(app,/renderStemOffline\(/,'exportInstrumentStem debe delegar al Worker offline');
+});
+
+test('P1-4: errores de lectura/corrupción en arranque IndexedDB se notifican y CI ejecuta stress-test',async()=>{
+ const failingBackend={
+  async get(){throw new Error('IndexedDB corrupta al leer snapshot');},
+  async getAllEntries(){throw new Error('IndexedDB corrupta al leer diario');}
+ };
+ const errs=[];
+ assert.equal(await loadAutosave({backend:failingBackend,onError:m=>errs.push(m)}),null);
+ assert.equal(await recoverInterruptedTake({backend:failingBackend,onError:m=>errs.push(m)}),null);
+ assert.equal(errs.length,2,'loadAutosave y recoverInterruptedTake deben notificar fallos de lectura');
+ assert.match(errs[0],/corrupta/);
+ assert.match(errs[1],/corrupta/);
+
+ const app=readFileSync(new URL('./dist/app.mjs',import.meta.url),'utf8');
+ assert.match(app,/recoverInterruptedTake\(\{onError:onStorageFailure\}\)/);
+ assert.match(app,/loadAutosave\(\{onError:onStorageFailure\}\)/);
+ assert.match(app,/No se pudo restaurar la sesión autoguardada/);
+
+ const ci=readFileSync(new URL('./.github/workflows/test.yml',import.meta.url),'utf8');
+ assert.match(ci,/stress-test\.mjs/,'el workflow de CI debe ejecutar stress-test.mjs');
+});
+
+// =====================================================================
+// Fase 3 (P2): Pool AudioWorklet sin GC en process(), bloqueo multi-pestaña, fase stopClock e higiene/docs
+// =====================================================================
+test('P2-1: AudioWorklet recicla buffers del pool sin alocar Float32Array en process() y evita duplicar mono',()=>{
+ let Impl,allocsInProcess=0,counting=false;
+ const RealF32=Float32Array;
+ function TrackedF32(...args){
+  if(counting)allocsInProcess++;
+  return new RealF32(...args);
+ }
+ TrackedF32.prototype=RealF32.prototype;
+ const posted=[];
+ const sandbox={
+  Float32Array:TrackedF32,
+  ArrayBuffer,
+  Math,
+  currentFrame:0,
+  AudioWorkletProcessor:class{
+   constructor(){
+    this.port={
+     postMessage:(data,transfer)=>{
+      posted.push({data,transfer});
+     }
+    };
+   }
+  },
+  registerProcessor:(_n,k)=>{Impl=k;}
+ };
+ vm.runInNewContext(readFileSync(new URL('./dist/capture.js',import.meta.url),'utf8'),sandbox);
+ const cap=new Impl();
+ cap.port.onmessage({data:{cmd:'start',id:501,delayFrames:0}});
+
+ const monoIn=new RealF32(1024).fill(0.25);
+ counting=true;
+ for(let b=0;b<20;b++){
+  sandbox.currentFrame=b*1024;
+  const before=posted.length;
+  cap.process([[monoIn]]);
+  if(posted.length>before){
+   const last=posted[posted.length-1];
+   if(last.data.left){
+    // El hilo principal repone un ArrayBuffer vacío fuera de process()
+    counting=false;
+    cap.port.onmessage({data:{cmd:'supply',buffers:[new ArrayBuffer(2048*4)]}});
+    counting=true;
+   }
+  }
+ }
+ counting=false;
+ const monoChunks=posted.filter(p=>p.data.left);
+ assert.equal(monoChunks.length,10);
+ assert.equal(allocsInProcess,0,'process() no debe alocar ningún Float32Array en régimen estacionario con pool');
+ assert.equal(monoChunks[0].data.channels,1);
+ assert.equal(monoChunks[0].data.left,monoChunks[0].data.right,'captura mono debe compartir referencia left === right');
+ assert.equal(monoChunks[0].transfer.length,1,'captura mono solo transfiere 1 ArrayBuffer');
+ near(monoChunks[0].data.left[0],0.25);
+
+ // Prueba estéreo en bloque completo de 2048 samples
+ posted.length=0;
+ cap.port.onmessage({data:{cmd:'start',id:502,delayFrames:0}});
+ const stL=new RealF32(1024).fill(0.4),stR=new RealF32(1024).fill(-0.6);
+ cap.process([[stL,stR]]);
+ cap.process([[stL,stR]]);
+ const stChunk=posted.find(p=>p.data.left);
+ assert.ok(stChunk);
+ assert.equal(stChunk.data.channels,2);
+ assert.equal(stChunk.transfer.length,2);
+ near(stChunk.data.left[10],0.4);
+ near(stChunk.data.right[10],-0.6);
+});
+
+test('P2-2: bloqueo multi-pestaña protege el diario en vivo frente a otra pestaña concurrente',async()=>{
+ const locks=createMemoryLockManager();
+ const backend=createMemoryAutosaveBackend();
+ let insts=addInstrument([],{id:'tab-a',portId:'p1'});
+ const tracks=makeTracks(insts,()=>48000);
+
+ // Pestaña A adquiere el bloqueo exclusivo de grabación e inicia su diario
+ const lockA=await acquireRecordingLock({locks});
+ assert.equal(lockA.ok,true);
+ const journalA=await createLiveJournal({bpm:126,instruments:insts},{backend,locks,holdsRecordingLock:true});
+ routeMidiEvent(tracks,'p1',40,[0x90,64,100]);
+ assert.equal((await journalA.flush({tracks},500)).ok,true);
+
+ // Pestaña B intenta grabar al mismo tiempo: bloqueada limpiamente
+ const lockB=await acquireRecordingLock({locks});
+ assert.equal(lockB.ok,false);
+ assert.match(lockB.message,/otra pestaña/i);
+
+ // Pestaña B intenta autoguardar una edición suya o abrir otro diario sin tener el lock: rechazado sin borrar el diario de A
+ const errsB=[];
+ const saveB=await saveAutosave(new ArrayBuffer(32),{backend,locks,onError:m=>errsB.push(m)});
+ assert.equal(saveB.ok,false);
+ assert.equal(saveB.locked,true);
+ assert.equal(errsB.length,1);
+
+ const errsJournalB=[];
+ const journalB=await createLiveJournal({bpm:90,instruments:insts},{backend,locks,onError:m=>errsJournalB.push(m)});
+ assert.equal(errsJournalB.length,1);
+ assert.equal((await journalB.flush({tracks},100)).ok,false);
+
+ // El diario de la Pestaña A sigue 100% intacto
+ const recA=await recoverInterruptedTake({backend});
+ assert.ok(recA);
+ assert.equal(recA.bpm,126);
+ assert.equal(recA.take.tracks[0].events[0].bytes[1],64);
+
+ // Pestaña A finaliza su toma, guarda su instantánea con holdsRecordingLock y libera el lock
+ const saveA=await saveAutosave(new ArrayBuffer(64),{backend,locks,holdsRecordingLock:true});
+ assert.equal(saveA.ok,true);
+ lockA.release();
+
+ // Ahora la Pestaña B sí puede adquirir el bloqueo de grabación
+ const lockB2=await acquireRecordingLock({locks});
+ assert.equal(lockB2.ok,true);
+ lockB2.release();
+});
+
+test('P2-3: disableMidiClock envía Stop MIDI sin reiniciar la fase del metrónomo ni de la toma activa',()=>{
+ const beats=[],ticks=[],stops=[];
+ const tr=createTransport({
+  lookaheadMs:50,maxDriftMs:5000,
+  onBeat:(b,acc,t)=>beats.push({b,acc,t}),
+  onMidiTick:t=>ticks.push(t),
+  onMidiStop:r=>stops.push(r)
+ });
+ let now=0;
+ tr.start({now,initialBpm:120,sendMidiClock:true,countIn:0,leadMs:0});
+ // Avanza hasta 750 ms (mitad entre beat 1 = 500 ms y beat 2 = 1000 ms)
+ for(;now<=750;now+=25)tr.advance(now);
+ assert.equal(tr.midiClock,true);
+ const ticksBefore=ticks.length;
+
+ // Se detiene solo el clock externo (ej. pestaña en segundo plano con metrónomo o grabación activa)
+ assert.equal(tr.disableMidiClock('Pestaña en segundo plano'),true);
+ assert.equal(tr.midiClock,false);
+ assert.equal(tr.active,true);
+ assert.equal(stops.length,1);
+
+ // Avanza hasta 1600 ms: no salen más 0xF8, pero los beats internos siguen exactamente en 1000 ms y 1500 ms
+ for(;now<=1600;now+=25)tr.advance(now);
+ assert.equal(ticks.length,ticksBefore,'no deben emitirse pulsos 0xF8 tras disableMidiClock');
+ assert.deepEqual(beats.map(b=>Math.round(b.t)),[0,500,1000,1500]);
+
+ const app=readFileSync(new URL('./dist/app.mjs',import.meta.url),'utf8');
+ assert.ok(!/\baudioPeaks\b/.test(app),'import audioPeaks muerto eliminado de app.mjs');
+ assert.ok(!/\btransportLoop\b/.test(app),'variable muerta transportLoop eliminada de app.mjs');
+ assert.match(app,/transport\.disableMidiClock\(/);
+ assert.match(app,/cmd:'supply'/);
+});
+
+test('P2-4: MANUAL.md documenta el esquema multipista completo de .zone (instruments, tracks, pcmIndex, latencyMs, instId)',()=>{
+ const manual=readFileSync(new URL('./MANUAL.md',import.meta.url),'utf8');
+ for(const term of ['latencyMs','instruments','take.tracks','pcmIndex','instId']){
+  assert.ok(manual.includes(term),`MANUAL.md debe documentar ${term} en el formato .zone`);
+ }
 });

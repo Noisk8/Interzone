@@ -72,6 +72,9 @@ export function createTransport({
   let scheduledZero = false;
   let crossedZero = false;
   let tempos = [{ ms: 0, bpm: 120 }];
+  let cueBeats = 0;
+  let cueStartTick = 0;
+  let cueZeroTick = 0;
 
   function clampBpm(v) {
     return Number.isFinite(v) && v >= 30 && v <= 300 ? v : bpm;
@@ -88,6 +91,9 @@ export function createTransport({
     lastNow = now;
     midiClock = !!sendMidiClock;
     countInBeats = Math.max(0, Math.floor(countIn));
+    cueBeats = 0;
+    cueStartTick = 0;
+    cueZeroTick = 0;
     tick = -countInBeats * PPQN;
     segOriginMs = now + leadMs;
     segTicks = 0;
@@ -104,6 +110,40 @@ export function createTransport({
     }
   }
 
+  // Arma una cuenta regresiva cuantizada sobre un transporte/MIDI Clock ya activo sin interrumpir 0xF8 ni re-enviar 0xFA.
+  function cueCountIn(beats = BEATS_PER_BAR) {
+    const cleanBeats = Math.max(0, Math.floor(beats));
+    if (!active || cleanBeats <= 0) return false;
+    const alignTicks = cleanBeats >= BEATS_PER_BAR ? BEATS_PER_BAR * PPQN : PPQN;
+    const baseTick = Math.max(0, tick);
+    cueStartTick = Math.ceil(baseTick / alignTicks) * alignTicks;
+    cueZeroTick = cueStartTick + cleanBeats * PPQN;
+    cueBeats = cleanBeats;
+    countInBeats = 0;
+    scheduledZero = false;
+    crossedZero = false;
+    zeroMs = nextMs + (cueZeroTick - tick) * clockMs(bpm);
+    return true;
+  }
+
+  function cancelCountIn() {
+    if (cueBeats > 0) {
+      cueBeats = 0;
+      cueStartTick = 0;
+      cueZeroTick = 0;
+      scheduledZero = true;
+      crossedZero = true;
+      return true;
+    }
+    if (active && countInBeats > 0 && (!scheduledZero || lastNow < zeroMs)) {
+      countInBeats = 0;
+      scheduledZero = true;
+      crossedZero = true;
+      return true;
+    }
+    return false;
+  }
+
   function setBpm(nextBpm, now = lastNow) {
     const clean = clampBpm(nextBpm);
     if (clean === bpm) return bpm;
@@ -113,6 +153,9 @@ export function createTransport({
       segTicks = 0;
       if (tick < 0) {
         zeroMs = nextMs + (-tick) * clockMs(bpm);
+        tempos = [{ ms: 0, bpm }];
+      } else if (cueBeats > 0 && !scheduledZero) {
+        zeroMs = nextMs + (cueZeroTick - tick) * clockMs(bpm);
         tempos = [{ ms: 0, bpm }];
       } else {
         const rel = Math.max(0, now - zeroMs);
@@ -144,7 +187,19 @@ export function createTransport({
           onCountIn(beatNum, countInBeats, beatNum === 1, t);
         }
       } else {
-        if (tick === 0 && !scheduledZero) {
+        if (cueBeats > 0) {
+          if (tick >= cueStartTick && tick < cueZeroTick) {
+            if ((tick - cueStartTick) % PPQN === 0) {
+              const beatNum = (tick - cueStartTick) / PPQN + 1;
+              onCountIn(beatNum, cueBeats, beatNum === 1, t);
+            }
+          } else if (tick === cueZeroTick && !scheduledZero) {
+            scheduledZero = true;
+            zeroMs = t;
+            tempos = [{ ms: 0, bpm }];
+            onScheduleZero(zeroMs);
+          }
+        } else if (tick === 0 && !scheduledZero) {
           scheduledZero = true;
           zeroMs = t;
           tempos = [{ ms: 0, bpm }];
@@ -152,7 +207,8 @@ export function createTransport({
           onScheduleZero(zeroMs);
         }
         if (midiClock) onMidiTick(t, tick);
-        if (tick % PPQN === 0) {
+        const inCueWindow = cueBeats > 0 && tick >= cueStartTick && tick < cueZeroTick;
+        if (!inCueWindow && tick % PPQN === 0) {
           const beat = tick / PPQN;
           onBeat(beat, beat % BEATS_PER_BAR === 0, t);
         }
@@ -164,9 +220,18 @@ export function createTransport({
     // Activa el inicio real de cuenta regresiva únicamente cuando el tiempo actual llega a zeroMs
     if (active && scheduledZero && !crossedZero && now >= zeroMs) {
       crossedZero = true;
+      cueBeats = 0;
       onCountInDone(zeroMs);
     }
     return active;
+  }
+
+  // Detiene únicamente el envío de MIDI Clock externo (emitiendo 0xFC) sin reiniciar la fase del metrónomo ni de una toma en curso.
+  function disableMidiClock(reason = 'Detenido') {
+    if (!active || !midiClock) return false;
+    midiClock = false;
+    onMidiStop(reason);
+    return true;
   }
 
   function stop(reason = 'Detenido') {
@@ -174,15 +239,19 @@ export function createTransport({
     const wasMidi = midiClock;
     active = false;
     midiClock = false;
+    cueBeats = 0;
     if (wasMidi) onMidiStop(reason);
   }
 
   function inCountInAt(now = lastNow) {
-    return active && countInBeats > 0 && (!scheduledZero || now < zeroMs);
+    return active && (countInBeats > 0 || cueBeats > 0) && (!scheduledZero || now < zeroMs);
   }
 
   return {
     start,
+    cueCountIn,
+    cancelCountIn,
+    disableMidiClock,
     advance,
     stop,
     setBpm,

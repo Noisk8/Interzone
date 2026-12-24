@@ -12,3 +12,4 @@ jobs:
         with:
           node-version: 22
       - run: node --test test.mjs
+      - run: node --test stress-test.mjs

@@ -1,30 +1,31 @@
-import {wav,midi,normalizePeak,peakOf} from './codec.mjs';
+import {midi} from './codec.mjs';
 import {
  MAX_INSTRUMENTS,NO_AUDIO,ANY_MIDI_PORT,normalizeMidiMessage,parseMidiPacket,describeMidiMessage,
- instrumentsForMidi,instrumentsForPort,trackLabels,makeTracks,routeMidiEvent,routeAudioChunk,panicMessages
+ instrumentsForMidi,instrumentsForPort,trackLabels,makeTracks,routeMidiEvent,routeAudioChunk,captureDelayFrames,panicMessages
 } from './instruments.mjs';
 import {createTransport,defaultClockMs,sendMidiStop,isHardwareStopMessage} from './transport.mjs';
-import {tempoMap,noteSpans,audioPeaks,demoTake} from './arrange.mjs';
+import {tempoMap,noteSpans,demoTake} from './arrange.mjs';
 import {
  moveClip,trimClip,nudgeClip,resetClip,fullSpans,clipSpans,arrangementEndMs,clipStartMs,
  clipEndMs,clipEndBeat,clipLength,replaceClip,fmtBeat,beatToPx,pxToBeat,clipIdFor,
  findClipForInstrument,trackSource
 } from './clips.mjs';
 import {serializeSession,parseSession} from './session.mjs';
-import {saveAutosave,loadAutosave,createLiveJournal,recoverInterruptedTake} from './autosave.mjs';
+import {saveAutosave,loadAutosave,createLiveJournal,recoverInterruptedTake,acquireRecordingLock} from './autosave.mjs';
 import {createProject} from './project.mjs';
 import {renderInstrumentRack} from './rack.mjs';
 import {createPeakCache,buildPeakCache} from './peaks.mjs';
 import {createPerfMonitor,adaptiveLookahead,estimateTakeBytes,defaultBudgetBytes,memoryStatus,fmtMB,createPaintGovernor} from './perf.mjs';
 import {createHeartbeat} from './heartbeat.mjs';
-import {renderMaster} from './render-offline.mjs';
+import {renderMaster,renderStem} from './render-offline.mjs';
 
 const $=id=>document.getElementById(id),ui=(id,fn)=>$(id)?.addEventListener('click',fn);
 const status=(m,error=false)=>{$('status').textContent=m;$('status').className=error?'error':'';};
 const mono=performance;
 const project=createProject({initialBpm:120,initialLatencyMs:0});
 
-let engine,access,chosen=new Set(),uncheckedClockNames=new Set(),outputs=[],transportLoop=null,take=null,audio=null,audioBusy=false;
+let engine,access,chosen=new Set(),uncheckedClockNames=new Set(),outputs=[],take=null,audio=null,audioBusy=false,activeRecLock=null;
+function releaseRecordingLock(){if(activeRecLock){const l=activeRecLock;activeRecLock=null;l.release();}}
 let unsavedChanges=false,autosaveTimer=null,liveFlushTimer=null;
 // Una instantánea anterior nunca debe retirar el diario de una toma posterior.
 let storageTail=Promise.resolve();
@@ -127,7 +128,10 @@ function applyTempo(){
  if(!Number.isFinite(v)||v<30||v>300){$('bpm').value=project.bpm;return;}
  if(v!==project.bpm){
   const now=mono.now();project.bpm=v;transport.setBpm(v,now);
-  if(take&&!take.done&&now>=take.zero)take.tempos.push({ms:Math.max(0,now-take.zero),bpm:v});
+  if(take&&!take.done){
+   if(now<take.zero)take.tempos=[{ms:0,bpm:v}];
+   else take.tempos.push({ms:Math.max(0,now-take.zero),bpm:v});
+  }
   scheduleAutosave();
  }
  if(transport.midiClock)notifyTransport(`Enviando clock · ${project.bpm} BPM → ${outputs.map(p=>(p.name||p.id).trim()).join(', ')}`);
@@ -143,9 +147,8 @@ $('latency')?.addEventListener('change',()=>{
 
 function stopClock(m='Detenido'){
  if(!transport.midiClock)return;
- transport.stop(m);
- if(!take&&!metroOn)stopTransportLoop();
- else{transport.start({now:mono.now(),initialBpm:project.bpm,sendMidiClock:false,countIn:0,leadMs:0});ensureTransportLoop();}
+ if(take||metroOn){transport.disableMidiClock(m);ensureTransportLoop();}
+ else{transport.stop(m);stopTransportLoop();}
 }
 
 ui('start',async()=>{
@@ -185,7 +188,7 @@ ui('panic',async()=>{
 });
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopClock('Clock detenido: la pestaña quedó en segundo plano.');});
 // Cerrar/recargar la pestaña con el clock activo dejaba al hardware corriendo sin 0xFC: envía Stop siempre.
-window.addEventListener('pagehide',()=>{if(transport.midiClock){sendMidiStop(outputs,mono.now(),transport.lookaheadMs);transport.stop('Detenido');}});
+window.addEventListener('pagehide',()=>{if(transport.midiClock){const outs=outputs;outputs=[];sendMidiStop(outs,mono.now(),Math.max(transport.lookaheadMs,queuedUntil-mono.now()));transport.stop('Detenido');}});
 
 // ---- Dispositivos MIDI y Audio ----
 const arrangement=$('arrangement'),viewport=document.querySelector('.viewport'),player=$('player');
@@ -366,14 +369,20 @@ function onCapture(cap,data){
  if(data.xruns!==undefined)cap.xruns=data.xruns;
  if(data.peak!==undefined){
   cap.peak=data.peak;
+  if(data.peak>=.99){clipped=true;const latch=$('clip-latch');if(latch)latch.hidden=false;}
   if(cap===audio){
-   if(data.peak>=.99)clipped=true;
    $('level').value=data.peak;const latch=$('clip-latch');if(latch)latch.hidden=!clipped;
    $('peak').textContent=data.peak<0.00001?(clipped?'Sin señal · saturación previa':'Sin señal'):(20*Math.log10(data.peak)).toFixed(1)+' dBFS'+(clipped?' · saturación':'');
   }
  }
  if(!take||data.id!==take.zero)return;
- if(data.left&&routeAudioChunk(take.tracks,cap.key,data,(t,c)=>{(t.peaks??=createPeakCache()).append(c.left,c.right);})>0)drawNeeded=true;
+ if(data.left){
+  if(cap.node?.port){
+   const supply=data.channels===2?[new ArrayBuffer(2048*4),new ArrayBuffer(2048*4)]:[new ArrayBuffer(2048*4)];
+   cap.node.port.postMessage({cmd:'supply',buffers:supply},supply);
+  }
+  if(routeAudioChunk(take.tracks,cap.key,data,(t,c)=>{(t.peaks??=createPeakCache()).append(c.left,c.right);})>0)drawNeeded=true;
+ }
  if(data.stop){cap.stopped=true;if(take.done&&take.caps.every(c=>c.stopped))finish();}
 }
 
@@ -477,9 +486,8 @@ function activateRecordingTake(startZeroMs=mono.now()){
  if(startZeroMs<=now+5)$('take').textContent=`Grabando ${nm} pista(s) MIDI y ${na} pista(s) de audio…`;
  for(const c of take.caps){
   c.stopped=false;
-  // Calcula frames exactos de espera hasta zeroMs + compensación de latencia positiva
-  const waitMs=Math.max(0,(startZeroMs-mono.now())+Math.max(0,project.latencyMs));
-  const delayFrames=Math.round(waitMs*c.ctx.sampleRate/1000);
+  // Calcula frames exactos de espera hasta zeroMs; latencyMs se compensa una sola vez y sin pérdida en audioChunks
+  const delayFrames=captureDelayFrames(startZeroMs,mono.now(),c.ctx.sampleRate);
   c.node.port.postMessage({cmd:'start',id:take.zero,delayFrames});
  }
  clearTimeout(autosaveTimer);
@@ -487,7 +495,7 @@ function activateRecordingTake(startZeroMs=mono.now()){
  const header={bpm:project.bpm,latencyMs:project.latencyMs,instruments:project.instruments.map(i=>({...i})),tempos:take.tempos.slice()};
  $('session-mode').textContent='Grabando · pendiente de autoguardado';
  queueStorage(async()=>{
-  recording.journal=await createLiveJournal(header,{onError:onStorageFailure});
+  recording.journal=await createLiveJournal(header,{onError:onStorageFailure,holdsRecordingLock:true});
  });
  startLiveAutosaveLoop(recording);
  take.limit=setTimeout(end,300000);
@@ -497,18 +505,25 @@ function activateRecordingTake(startZeroMs=mono.now()){
 ui('record',async()=>{
  if(audioBusy||pendingTakeStart||take)return;
  if(project.saved&&!project.saved.demo&&!window.confirm('La toma anterior se reemplazará. ¿Ya descargaste o guardaste tu sesión .zone?'))return;
+ const lock=await acquireRecordingLock();
+ if(!lock.ok){status(lock.message,true);return;}
+ activeRecLock=lock;
  for(const req of project.audioRequestsForStartup()){
   if(!captures.has(capKey(req.deviceId))){try{await ensureCapture(req.deviceId);}catch{}}
  }
  await refreshAudioDevices();
  const hasMidi=project.instruments.some(i=>i.armed!==false&&i.portId&&(i.portId===ANY_MIDI_PORT||access?.inputs.get(i.portId)?.state==='connected'));
  const hasAud=project.instruments.some(i=>i.armed!==false&&i.audioDeviceId!==NO_AUDIO&&captures.has(capKey(i.audioDeviceId)));
- if(!hasMidi&&!hasAud){$('devices').open=true;status('Asigna una entrada MIDI conectada o habilita audio en un instrumento armado.',true);return;}
+ if(!hasMidi&&!hasAud){releaseRecordingLock();$('devices').open=true;status('Asigna una entrada MIDI conectada o habilita audio en un instrumento armado.',true);return;}
  applyTempo();
  const countInBeats=$('countin')?.checked?4:0;
  if(countInBeats>0){
   pendingTakeStart=true;$('record').disabled=true;$('end').disabled=false;
-  transport.start({now:mono.now(),initialBpm:project.bpm,sendMidiClock:transport.midiClock,countIn:countInBeats,leadMs:20});
+  if(transport.active&&transport.midiClock){
+   transport.cueCountIn(countInBeats);
+  }else{
+   transport.start({now:mono.now(),initialBpm:project.bpm,sendMidiClock:false,countIn:countInBeats,leadMs:20});
+  }
   ensureTransportLoop();transport.advance(mono.now());
   return;
  }
@@ -519,20 +534,22 @@ ui('record',async()=>{
 ui('end',end);
 function end(){
  if(pendingTakeStart){
-  pendingTakeStart=false;if(!transport.midiClock){transport.stop('Detenido');stopTransportLoop();}
+  pendingTakeStart=false;transport.cancelCountIn();releaseRecordingLock();
+  if(!transport.midiClock&&!metroOn){transport.stop('Detenido');stopTransportLoop();}
   $('record').disabled=false;$('end').disabled=true;$('take').textContent='Grabación cancelada';return;
  }
  if(!take||take.done)return;
  stopLiveAutosaveLoop();
  if(take.zero>mono.now()){
   // Cancelada durante los últimos milisegundos previos al pulso 1
+  transport.cancelCountIn();
   for(const c of take.caps){try{c.node.port.postMessage({cmd:'stop',id:take.zero});}catch{}}
   const cancelled=take;
   clearTimeout(cancelled.limit);
   queueStorage(()=>cancelled.journal?.clear());
   take=null;
   $('session-mode').textContent='Grabación cancelada';
-  scheduleAutosave(true);
+  scheduleAutosave(true,{releaseLock:true});
   if(!transport.midiClock&&!metroOn){transport.stop('Detenido');stopTransportLoop();}
   for(const id of ['record','input','audio','midi','demo'])$(id).disabled=false;
   $('end').disabled=true;$('take').textContent='Grabación cancelada';renderInstruments();return;
@@ -561,7 +578,7 @@ function finish(){
   await finished.journal?.flush(finished,finished.duration);
   delete finished.journal;
  });
- scheduleAutosave(true);
+ scheduleAutosave(true,{releaseLock:true});
 }
 
 // ---- Exportación y Persistencia ----
@@ -577,9 +594,16 @@ function cloneableTake(t){
  if(t.tracks)o.tracks=t.tracks.map(tr=>({instId:tr.instId,name:tr.name,rate:tr.rate,channels:tr.channels,events:tr.events,chunks:tr.chunks,mute:tr.mute,solo:tr.solo,volume:tr.volume,latencyMs:tr.latencyMs,audioChannel:tr.audioChannel,midiChannel:tr.midiChannel,portId:tr.portId}));
  return o;
 }
-function renderMasterOffline(normalize){
- const job={take:cloneableTake(project.saved),clips:project.hist.present,instruments:project.instruments.map(i=>({id:i.id,name:i.name,mute:i.mute,solo:i.solo,volume:i.volume,latencyMs:i.latencyMs})),normalize:!!normalize};
- const inline=()=>renderMaster(job);
+function buildOfflineJob(normalize,extra={}){
+ return {
+  take:cloneableTake(project.saved),
+  clips:project.hist.present,
+  instruments:project.instruments.map(i=>({id:i.id,name:i.name,mute:i.mute,solo:i.solo,volume:i.volume,latencyMs:i.latencyMs})),
+  normalize:!!normalize,
+  ...extra
+ };
+}
+function runOfflineWorker(job,inline){
  if(typeof Worker==='undefined')return Promise.resolve(inline());
  return new Promise((resolve,reject)=>{
   let w;
@@ -590,6 +614,14 @@ function renderMasterOffline(normalize){
   w.onerror=fallback;
   try{w.postMessage({id:1,job});}catch{fallback();}
  });
+}
+function renderMasterOffline(normalize){
+ const job=buildOfflineJob(normalize);
+ return runOfflineWorker(job,()=>renderMaster(job));
+}
+function renderStemOffline(instId,normalize){
+ const job=buildOfflineJob(normalize,{stemInstId:instId});
+ return runOfflineWorker(job,()=>renderStem({...job,instId}));
 }
 let exporting=false;
 ui('wav',async()=>{
@@ -611,33 +643,51 @@ ui('mid',()=>{
  const m=project.exportMaster().midi;
  if(m)download(midi(m.events,m.tempos,m.duration),'audio/midi','mid');
 });
-function exportInstrumentStem(instId,kind){
- if(!project.saved||take)return;
- const stem=project.exportStem(instId);
+async function exportInstrumentStem(instId,kind){
+ if(exporting||!project.saved||take)return;
  const inst=project.instruments.find(i=>i.id===instId);
  const slug=(inst?.name||instId).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
- if(kind==='wav'&&stem.audio){
-  const chunks=$('norm-wav')?.checked?normalizePeak(stem.audio.chunks,-1):stem.audio.chunks;
-  download(wav(chunks,stem.audio.rate,stem.audio.channels,5),'audio/wav','wav',slug);
- }else if(kind==='mid'&&stem.midi){
-  download(midi(stem.midi.events,stem.midi.tempos,stem.midi.duration),'audio/midi','mid',slug);
+ if(kind==='wav'){
+  exporting=true;
+  status(`Renderizando stem WAV (${inst?.name||slug}) fuera del hilo de la interfaz…`);
+  const t0=performance.now();
+  try{
+   const r=await renderStemOffline(instId,$('norm-wav')?.checked);
+   if(!r){status(`La pista ${inst?.name||slug} no tiene audio exportable.`,true);return;}
+   download(r.buffer,'audio/wav','wav',slug);
+   const ms=Math.round(performance.now()-t0);
+   if(r.peak>1&&!$('norm-wav')?.checked)status(`Stem ${inst?.name||slug} superaba 0 dBFS: se normalizó a -1 dBFS (${ms} ms).`,true);
+   else status(`Stem WAV (${inst?.name||slug}) renderizado en ${ms} ms.`);
+  }catch(e){status('Error al renderizar stem: '+e.message,true);}
+  finally{exporting=false;refreshEditUi();}
+ }else if(kind==='mid'){
+  const stem=project.exportStem(instId);
+  if(stem.midi)download(midi(stem.midi.events,stem.midi.tempos,stem.midi.duration),'audio/midi','mid',slug);
  }
 }
 
-function scheduleAutosave(immediate=false){
+function scheduleAutosave(immediate=false,{releaseLock=false}={}){
  clearTimeout(autosaveTimer);
  const run=()=>{
-  if(take)return;
+  if(take){if(releaseLock)releaseRecordingLock();return;}
+  const holds=!!activeRecLock;
   try{
    const buf=serializeSession({
     name:'Sesión INTERZONE',bpm:project.bpm,latencyMs:project.latencyMs,
     instruments:project.instruments,take:project.saved||null,clips:project.hist.present
    });
    queueStorage(async()=>{
-    const res=await saveAutosave(buf,{onError:onStorageFailure});
-    if(res.ok&&!take&&!project.saved?.demo)$('session-mode').textContent=`Autoguardado local · ${fmtClockTime(res.savedAt)}`;
+    try{
+     const res=await saveAutosave(buf,{onError:onStorageFailure,holdsRecordingLock:holds});
+     if(res.ok&&!take&&!project.saved?.demo)$('session-mode').textContent=`Autoguardado local · ${fmtClockTime(res.savedAt)}`;
+    }finally{
+     if(releaseLock)releaseRecordingLock();
+    }
    });
-  }catch(err){onStorageFailure(err.message||String(err));}
+  }catch(err){
+   if(releaseLock)releaseRecordingLock();
+   onStorageFailure(err.message||String(err));
+  }
  };
  if(immediate)void run();else autosaveTimer=setTimeout(run,350);
 }
@@ -1194,7 +1244,7 @@ refreshEditUi();
 requestAnimationFrame(render);
 
 (async()=>{
- const interrupted=await recoverInterruptedTake();
+ const interrupted=await recoverInterruptedTake({onError:onStorageFailure});
  if(interrupted){
   applyLoadedSession(interrupted);
   unsavedChanges=true;
@@ -1202,14 +1252,16 @@ requestAnimationFrame(render);
   status('Se recuperó automáticamente una grabación en curso tras un cierre inesperado.');
   scheduleAutosave(true);
  }else{
-  const draftSaved=await loadAutosave();
+  const draftSaved=await loadAutosave({onError:onStorageFailure});
   if(draftSaved?.buffer){
    try{
     const restored=parseSession(draftSaved.buffer);
     applyLoadedSession(restored);
     $('session-mode').textContent=`Sesión restaurada · ${fmtClockTime(draftSaved.savedAt||Date.now())}`;
     status('Sesión anterior restaurada automáticamente.');
-   }catch{}
+   }catch(err){
+    onStorageFailure('No se pudo restaurar la sesión autoguardada: '+(err?.message||err));
+   }
   }
  }
  void detectMidi();

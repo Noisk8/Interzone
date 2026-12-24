@@ -63,6 +63,16 @@ function validateTempos(tempos,fallbackBpm){
  });
 }
 
+function samePcmChunks(block,chunks,frames,channels){
+ if(block.frames!==frames||block.channels!==channels||block.chunks.length!==chunks.length)return false;
+ for(let i=0;i<chunks.length;i++){
+  const a=block.chunks[i],b=chunks[i];
+  if(a.left!==b.left)return false;
+  if(channels===2&&(a.right||a.left)!==(b.right||b.left))return false;
+ }
+ return true;
+}
+
 export function serializeSession({name='Sesión INTERZONE',bpm=120,latencyMs=0,take=null,clips=[],instruments=null}={}){
  const cleanBpm=Number.isFinite(Number(bpm))?Math.min(300,Math.max(30,Number(bpm))):120;
  const cleanLatency=Number.isFinite(Number(latencyMs))?Math.min(250,Math.max(-250,Number(latencyMs))):0;
@@ -86,9 +96,8 @@ export function serializeSession({name='Sesión INTERZONE',bpm=120,latencyMs=0,t
     const tChannels=tFrames>0?(tr.channels===2?2:1):0;
     let pcmIndex=-1;
     if(tFrames>0){
-     if(idx===0&&tChunks===primaryChunks&&tFrames===primaryFrames&&tChannels===primaryChannels){
-      pcmIndex=0;
-     }else{
+     pcmIndex=pcmBlocks.findIndex(b=>samePcmChunks(b,tChunks,tFrames,tChannels));
+     if(pcmIndex<0){
       pcmIndex=pcmBlocks.length;
       pcmBlocks.push({chunks:tChunks,frames:tFrames,channels:tChannels});
      }
@@ -211,7 +220,7 @@ export function parseSession(buffer){
   const frames0=meta.take.frames||0;
   const ch0=meta.take.channels===2?2:1;
   const pcmLoaded=[];
-  if(frames0>0)pcmLoaded[0]=readPcm(frames0,ch0);
+  if(frames0>0)pcmLoaded[0]={chunks:readPcm(frames0,ch0),frames:frames0,channels:ch0};
   const events0=validateEvents(meta.take.events||[],'take.events');
   const tempos=validateTempos(meta.take.tempos,bpm);
 
@@ -223,10 +232,13 @@ export function parseSession(buffer){
     const tCh=tr.channels===2?2:1;
     let tChunks=[];
     if(tFrames>0){
-     if(tr.pcmIndex===0&&pcmLoaded[0])tChunks=pcmLoaded[0];
-     else{
+     const hit=Number.isInteger(tr.pcmIndex)&&tr.pcmIndex>=0?pcmLoaded[tr.pcmIndex]:null;
+     if(hit){
+      if(hit.frames!==tFrames||hit.channels!==tCh)throw Error('Bloque PCM inconsistente en .zone.');
+      tChunks=hit.chunks;
+     }else{
       const loaded=readPcm(tFrames,tCh);
-      if(Number.isInteger(tr.pcmIndex)&&tr.pcmIndex>=0)pcmLoaded[tr.pcmIndex]=loaded;
+      if(Number.isInteger(tr.pcmIndex)&&tr.pcmIndex>=0)pcmLoaded[tr.pcmIndex]={chunks:loaded,frames:tFrames,channels:tCh};
       tChunks=loaded;
      }
     }
@@ -257,7 +269,7 @@ export function parseSession(buffer){
    duration,
    rate,
    channels:ch0,
-   chunks:pcmLoaded[0]||[],
+   chunks:pcmLoaded[0]?.chunks||[],
    events:events0,
    tempos,
    ...(tracks?{tracks}:{})

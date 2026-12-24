@@ -127,7 +127,7 @@ Durante el envío, el navegador programa pulsos con una ventana mínima de 180 m
 1. Conecta las salidas de línea de tus sintetizadores a tu interfaz de audio.
 2. Pulsa **Habilitar audio** y acepta el permiso del navegador.
 3. Elige tu interfaz en **Entrada de la interfaz**.
-4. Ajusta opcionalmente **Compensación de latencia (ms)** (`-250` a `+250` ms) para alinear con exactitud de muestra (*sample-accurate* `delayFrames` en [`dist/capture.js`](./dist/capture.js)) el audio de tus sintetizadores externos respecto al reloj MIDI y la cuenta regresiva.
+4. Ajusta opcionalmente **Compensación de latencia (ms)** (`-250` a `+250` ms) para alinear de forma no destructiva el audio de tus sintetizadores externos respecto al reloj MIDI y al inicio exacto por muestra (`delayFrames` en [`dist/capture.js`](./dist/capture.js)).
 5. Verifica el nivel en el medidor de la pista **AUDIO 01** y en la lectura de pico en dBFS (la línea inferior muestra `Sin señal` cuando no hay entrada activa).
 6. La señal capturada **no** se envía de vuelta a los altavoces para evitar acoples. Al restaurar una sesión guardada, se respetan las interfaces configuradas por instrumento (incluido `Sin pista de audio`).
 
@@ -172,7 +172,7 @@ El botón **↓ Guardar .zone** descarga un archivo binario (versión `1`) sin p
 | `0..3` | ASCII (4 bytes) | Magic `"ZONE"` (`0x5A 0x4F 0x4E 0x45`) |
 | `4..7` | `uint32 LE` | Longitud `N` en bytes de la cabecera JSON |
 | `8..8+N` | UTF-8 | Cabecera JSON con los metadatos de la sesión |
-| `8+N..` | `Float32 LE` | Audio PCM (solo si `take.frames > 0`): canal izquierdo (`frames * 4` bytes) y, si `take.channels === 2`, canal derecho (`frames * 4` bytes). En mono, al importar se duplica el canal izquierdo. |
+| `8+N..` | `Float32 LE` | Bloques de audio PCM concatenados sin pérdida (uno por cada `pcmIndex` único con `frames > 0`): canal izquierdo (`frames * 4` bytes) y, si `channels === 2`, canal derecho (`frames * 4` bytes). En mono o pistas que comparten interfaz, los bloques PCM idénticos se deduplican mediante `pcmIndex` y al importar se restauran en memoria *zero-copy*. |
 
 ### Metadatos de la cabecera JSON
 
@@ -181,16 +181,19 @@ El botón **↓ Guardar .zone** descarga un archivo binario (versión `1`) sin p
 | `version` | `number` | Versión del formato (`1`). |
 | `name` | `string` | Nombre de la sesión (por defecto `"Sesión INTERZONE"`). |
 | `savedAt` | `string` | Fecha y hora de guardado en formato ISO-8601 (`new Date().toISOString()`). |
-| `bpm` | `number` | Tempo actual de la sesión (por defecto `120`). |
+| `bpm` | `number` | Tempo actual de la sesión (`30` a `300`, por defecto `120`). |
+| `latencyMs` | `number` | Compensación no destructiva de latencia de audio en ms (`-250` a `+250`, por defecto `0`). |
+| `instruments` | `object[]` |Configuración del rack multipista (hasta 10 instrumentos con `id` permanente `instId`, `name`, `portId`, `midiChannel`, `audioDeviceId`, `audioChannel`, `latencyMs`, `armed`, `mute`, `solo`, `volume`, `color`). |
 | `take` | `object \| null` | Toma de audio/MIDI (`null` si la sesión no tiene toma). |
 | `take.demo` | `boolean` | `true` si la toma proviene de la demo simulada. |
 | `take.duration` | `number` | Duración total de la toma en milisegundos. |
-| `take.rate` | `number` | Frecuencia de muestreo en Hz (por defecto `48000`). |
-| `take.channels` | `1 \| 2` | Número de canales de audio (`1` mono, `2` estéreo). |
-| `take.events` | `{ ms, bytes }[]` | Eventos MIDI originales con marca de tiempo relativa en ms y bytes MIDI. |
+| `take.rate` | `number` | Frecuencia de muestreo base en Hz (por defecto `48000`). |
+| `take.channels` | `1 \| 2` | Número de canales del bloque primario (`1` mono, `2` estéreo). |
+| `take.events` | `{ ms, bytes }[]` | Eventos MIDI de la pista primaria con marca de tiempo relativa en ms y bytes MIDI. |
 | `take.tempos` | `{ ms, bpm }[]` | Mapa de tempos de la toma. |
-| `take.frames` | `number` | Cantidad de muestras por canal en el bloque PCM (`0` si no hay audio). |
-| `clips` | `object[]` | Clips del arreglo: `{ id, kind: "midi" \| "audio", start, srcStart, srcEnd }`, donde `start` está en negras (*beats*) y `srcStart`/`srcEnd` en ms de la toma fuente. |
+| `take.frames` | `number` | Cantidad de muestras por canal en el bloque PCM primario (`0` si la pista 0 no tiene audio). |
+| `take.tracks` | `object[]` | Pistas multipista grabadas vinculadas por `instId`, incluyendo `rate`, `channels`, `frames`, `pcmIndex` (`-1` sin audio, o índice al bloque PCM deduplicado), `events`, mezcla (`mute`, `solo`, `volume`) y ruteo. |
+| `clips` | `object[]` | Clips no destructivos del arreglo: `{ id, kind: "midi" \| "audio", instId?, track?, start, srcStart, srcEnd }`, donde `instId` vincula el clip permanentemente a su instrumento, `start` está en negras (*beats*) y `srcStart`/`srcEnd` en ms de la toma fuente. |
 
 ## 9. Checklist de hardware (SMK‑37 Pro y dos FM‑1)
 

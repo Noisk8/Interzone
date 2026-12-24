@@ -1,9 +1,12 @@
-// Worker de render offline: recibe un trabajo, devuelve el WAV como ArrayBuffer transferible.
-import { renderMaster } from './render-offline.mjs';
+// Worker de render offline: recibe un trabajo (master o stem), devuelve el WAV como ArrayBuffer transferible.
+import { renderMaster, renderStem } from './render-offline.mjs';
 
 export function handleRenderMessage(data) {
   try {
-    const r = renderMaster(data.job);
+    const job = data.job;
+    const r = job && job.stemInstId !== undefined
+      ? renderStem({ ...job, instId: job.stemInstId })
+      : renderMaster(job);
     if (!r) return { reply: { id: data.id, ok: true, empty: true }, transfer: [] };
     return {
       reply: { id: data.id, ok: true, buffer: r.buffer, peak: r.peak, normalized: r.normalized },
